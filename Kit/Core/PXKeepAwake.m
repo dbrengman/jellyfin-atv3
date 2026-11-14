@@ -22,7 +22,7 @@ void PXKeepAwake(BOOL video) {
     if (!gHeld) {
         PXAssertCreate create = (PXAssertCreate)iokit("IOPMAssertionCreateWithName");
         // kIOPMAssertionTypeNoIdleSleep, kIOPMAssertionLevelOn (255)
-        if (create && create(CFSTR("NoIdleSleepAssertion"), 255, CFSTR("PlexATV3 playback"), &gAssertion) == 0) gHeld = YES;
+        if (create && create(CFSTR("NoIdleSleepAssertion"), 255, CFSTR("JellyfinATV3 playback"), &gAssertion) == 0) gHeld = YES;
         PXLog(@"awake: idle sleep assertion %@", gHeld ? @"held" : @"failed");
     }
     if (!video) return;

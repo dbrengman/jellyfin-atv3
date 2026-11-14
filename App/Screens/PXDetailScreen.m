@@ -393,7 +393,7 @@ typedef NS_ENUM(NSInteger, PXZone) { PXZoneButtons, PXZoneCast, PXZoneExtras, PX
     [self showOverlay:PXL(@"Audio") rows:PXAudioRows(self.item, ^(NSInteger sid) {
         [weak closeOverlay];
         PXMarkTracksManual(weak.item.ratingKey);
-        [weak.item.server selectStreamsForPart:weak.item.part audio:sid subtitle:-1 done:^(id j, NSError *e) { [weak reloadItem]; }];
+        [weak.item.server selectStreamsForPart:weak.item.part audio:sid subtitle:-2 done:^(id j, NSError *e) { [weak reloadItem]; }];
     })];
 }
 

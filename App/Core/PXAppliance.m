@@ -29,7 +29,7 @@ void PXRegisterDevCommands(void);
 @implementation PXApplianceTemplate
 
 - (id)applianceCategories {
-    id cat = [PXCls("BRApplianceCategory") categoryWithName:@"Plex" identifier:@"plex-main" preferredOrder:0.0f];
+    id cat = [PXCls("BRApplianceCategory") categoryWithName:@"Jellyfin" identifier:@"jellyfin-main" preferredOrder:0.0f];
     // beigelist shows a category list (BLAppLegacyCategoryController) for
     // appliances like ours and asks for the categories while building it:
     // replace that list by the app right away (single category anyway).
@@ -105,7 +105,7 @@ void PXRegisterDevCommands(void);
             if ([it.raw[@"UltraBlurColors"] isKindOfClass:[NSDictionary class]]) d[@"colors"] = it.raw[@"UltraBlurColors"];
             [items addObject:d];
         }
-        completion(@{ @"title": pick[@"title"] ?: @"Plex", @"items": items });
+        completion(@{ @"title": pick[@"title"] ?: @"Jellyfin", @"items": items });
     }];
 }
 
@@ -159,7 +159,7 @@ static void PXInstallMenuIcon(void) {
 
 __attribute__((constructor)) static void PXInit(void) {
     @autoreleasepool {
-        PXLog(@"---- PlexATV3 %@ loaded into %@ ----", [PXKitBundle() objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
+        PXLog(@"---- JellyfinATV3 %@ loaded into %@ ----", [PXKitBundle() objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [[NSProcessInfo processInfo] processName]);
         PXRegisterFonts();
         migrateOldData();
@@ -169,7 +169,6 @@ __attribute__((constructor)) static void PXInit(void) {
         Class c = PXCreateSubclass("PXAppliance", base, [PXApplianceTemplate class]);
         PXLog(@"PXAppliance created: %@ (super %s)", c, base);
         PXInstallMenuIcon();
-        dispatch_async(dispatch_get_main_queue(), ^{ [[PXCompanion shared] start]; });
 #ifdef DEBUG
         dispatch_async(dispatch_get_main_queue(), ^{ PXRegisterDevCommands(); PXDebugStart(); });
 #endif

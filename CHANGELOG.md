@@ -5,6 +5,20 @@ changes that break settings or installation, minor for features, patch for
 fixes. Each release is a tag `vX.Y.Z` with a build attached on the GitHub
 Releases page (see `scripts/release.sh`).
 
+## [0.1.0] — Jellyfin port
+
+- Native Jellyfin client on the Apple TV 3 (fork of PlexATV3; `Kit/` unchanged).
+- Quick Connect linking, server URL entry, single saved server.
+- Home shelves for movies, shows and collections; library browsing, detail pages,
+  artwork, search and settings.
+- Direct play for H.264/AAC MP4; server-side HLS transcode for other sources.
+- Seek, resume position and watched state synced with Jellyfin.
+- Audio/subtitle selection (including subtitle stream index 0), burned-in text
+  subtitles, next-episode autoplay.
+- Sign-out returns to the link screen; token and server survive relaunch.
+- Out of scope: Discover/watchlist, Plex Companion, downloads, music/photos,
+  4K/HDR, tvOS.
+
 ## [1.2.0]
 
 - Fix: the screensaver no longer starts during a video, and the Apple TV

@@ -11,6 +11,7 @@
 #import <objc/message.h>
 #import "PXServer.h"
 #import "PXItem.h"
+#import "PXTracks.h"
 #import "PXLog.h"
 #import <objc/runtime.h>
 
@@ -64,6 +65,93 @@ void PXRegisterDevCommands(void) {
         if (!a.count) return;
         id stack = [[PXCls("BRApplicationStackManager") singleton] stack];
         [stack pushController:PXHostControllerForScreen(PXScreenForRatingKey(a[0]))];
+    });
+    // home / link: push the appliance screens directly (main menu included),
+    // useful when the TV is not reachable to navigate with the remote.
+    PXDebugRegister(@"home", ^(NSArray *a) {
+        id stack = [[PXCls("BRApplicationStackManager") singleton] stack];
+        [stack pushController:PXHostControllerForScreen(PXHomeScreenNew())];
+    });
+    PXDebugRegister(@"link", ^(NSArray *a) {
+        id stack = [[PXCls("BRApplicationStackManager") singleton] stack];
+        [stack pushController:PXHostControllerForScreen(PXLinkScreenNew(nil))];
+    });
+    // jf [appliance identifier]: open the Jellyfin appliance's root controller
+    // directly, to test the real launch path over SSH.
+    PXDebugRegister(@"jf", ^(NSArray *a) {
+        NSString *ident = a.count ? a[0] : @"merchant.com.jellyfinatv3.frontrow.appliance";
+        id mgr = [PXCls("BRApplianceManager") singleton];
+        id info = [mgr performSelector:@selector(applianceInfoForApplianceIdentifier:) withObject:ident];
+        id app = info ? [mgr performSelector:@selector(applianceForInfo:) withObject:info] : nil;
+        id root = [app performSelector:@selector(applianceController)];
+        PXLog(@"jf: info=%@ appliance=%@ root=%@", info, app, root);
+        if (root) [[[PXCls("BRApplicationStackManager") singleton] stack] pushController:root];
+    });
+    // menu: the appliance identifiers and what the main menu has loaded.
+    PXDebugRegister(@"menu", ^(NSArray *a) {
+        id mgr = [PXCls("BRApplianceManager") singleton];
+        for (id info in [mgr performSelector:@selector(applianceInfoList)])
+            PXLog(@"menu: key=%@ name=%@ principal=%@", [info valueForKey:@"key"], [info valueForKey:@"name"], [info valueForKey:@"principalClassName"]);
+        id menu = [(id)PXCls("ATVMainMenuController") performSelector:@selector(mainMenu)];
+        PXLog(@"menu: focus=%@ top=%@", [menu performSelector:@selector(focusedGridAppliance)], [menu performSelector:@selector(focusedTopShelfAppliance)]);
+    });
+    // where: the controller stack and the main menu's focused appliance.
+    PXDebugRegister(@"where", ^(NSArray *a) {
+        PXLog(@"where: stack=%@", [[[[PXCls("BRApplicationStackManager") singleton] stack] controllers] valueForKey:@"class"]);
+    });
+    // screens: each stack controller and the PXScreen it hosts.
+    PXDebugRegister(@"screens", ^(NSArray *a) {
+        for (id c in [[[PXCls("BRApplicationStackManager") singleton] stack] controllers]) {
+            id s = [c respondsToSelector:@selector(px_screen)] ? [c performSelector:@selector(px_screen)] : nil;
+            PXLog(@"screen: %@ %@", NSStringFromClass([c class]), s ? NSStringFromClass([s class]) : @"-");
+        }
+    });
+    // tabs: the home tab bar state (title, shown tab, focus).
+    PXDebugRegister(@"tabs", ^(NSArray *a) {
+        id home = nil;
+        for (id c in [[[PXCls("BRApplicationStackManager") singleton] stack] controllers]) {
+            id s = [c respondsToSelector:@selector(px_screen)] ? [c performSelector:@selector(px_screen)] : nil;
+            if ([NSStringFromClass([s class]) isEqual:@"PXHomeScreen"]) home = s;
+        }
+        if (!home) { PXLog(@"tabs: no home"); return; }
+        NSArray *tabs = [home valueForKey:@"_tabs"];
+        PXLog(@"tabs: index=%@ shown=%@ focused=%@ child=%@ titles=%@",
+              [home valueForKey:@"_tabIndex"], [home valueForKey:@"_shownTab"],
+              [home valueForKey:@"_tabsFocused"], [home valueForKey:@"_childFocused"],
+              [tabs valueForKey:@"title"]);
+    });
+    // find <text>: open the search screen with a query already typed (UI
+    // results without driving the on-screen keyboard).
+    PXDebugRegister(@"find", ^(NSArray *a) {
+        if (!a.count) return;
+        PXScreen *s = PXSearchScreenNew(YES);
+        [s setValue:[a[0] mutableCopy] forKey:@"_text"];
+        [s performSelector:@selector(updateQuery)];
+        [s performSelector:@selector(scheduleSearch)];
+        [[[PXCls("BRApplicationStackManager") singleton] stack] pushController:PXHostControllerForScreen(s)];
+    });
+    // meta <ratingKey>: streams and selected tracks of one item.
+    PXDebugRegister(@"meta", ^(NSArray *a) {
+        if (!a.count) return;
+        [[PXPlex shared].primaryServer metadata:a[0] done:^(NSDictionary *m, NSError *e) {
+            PXItem *it = m ? [PXItem itemWithJSON:m] : nil;
+            PXLog(@"meta: %@ err=%@ audio=%@ subtitle=%@", it.title, e.localizedDescription,
+                  PXShortTrack(it.selectedAudio), PXShortTrack(it.selectedSubtitle));
+            for (PXStream *s in it.audioStreams)
+                PXLog(@"meta audio: id=%ld %@ %@ default=%@", (long)s.streamID, s.codec, s.displayTitle, s.isDefault ? @"yes" : @"no");
+            for (PXStream *s in it.subtitleStreams)
+                PXLog(@"meta sub: id=%ld %@ %@ forced=%@", (long)s.streamID, s.codec, s.displayTitle, s.forced ? @"yes" : @"no");
+        }];
+    });
+    // tracks <ratingKey> <audioID> <subtitleID>: store a stream choice (as the
+    // audio/subtitle pickers do) without driving the UI.
+    PXDebugRegister(@"tracks", ^(NSArray *a) {
+        if (a.count < 3) return;
+        NSDictionary *part = @{ @"itemId": a[0], @"id": a[0] };
+        [[PXPlex shared] selectStreamsForPart:part audio:[a[1] integerValue] subtitle:[a[2] integerValue]
+                                         done:^(id j, NSError *e) {
+            PXLog(@"tracks: %@ audio=%@ subtitle=%@ err=%@", a[0], a[1], a[2], e.localizedDescription);
+        }];
     });
     // saver: is the screensaver showing (no screen capture needed).
     PXDebugRegister(@"saver", ^(NSArray *a) {

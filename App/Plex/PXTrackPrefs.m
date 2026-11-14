@@ -7,11 +7,11 @@
 #import "PXLocalize.h"
 
 NSArray *PXAudioLangChoices(void) {
-    return @[ @[ @"account", PXL(@"Comme mon compte Plex") ], @[ @"fr", PXL(@"Français") ], @[ @"en", PXL(@"Anglais") ], @[ @"orig", PXL(@"Version originale") ] ];
+    return @[ @[ @"account", PXL(@"Comme mon compte Jellyfin") ], @[ @"fr", PXL(@"Français") ], @[ @"en", PXL(@"Anglais") ], @[ @"orig", PXL(@"Version originale") ] ];
 }
 
 NSArray *PXSubModeChoices(void) {
-    return @[ @[ @"account", PXL(@"Comme mon compte Plex") ], @[ @"none", PXL(@"Aucun") ], @[ @"forced", PXL(@"Forcés seulement") ], @[ @"always", PXL(@"Toujours") ] ];
+    return @[ @[ @"account", PXL(@"Comme mon compte Jellyfin") ], @[ @"none", PXL(@"Aucun") ], @[ @"forced", PXL(@"Forcés seulement") ], @[ @"always", PXL(@"Toujours") ] ];
 }
 
 NSString *PXChoiceLabel(NSArray *choices, NSString *value) {
@@ -59,7 +59,7 @@ static PXStream *bestAudio(NSArray *streams, NSString *lang) {
 
 void PXApplyTrackPreferences(PXItem *item, void (^done)(BOOL changed)) {
     if (!item.part || [PXSettingGet(@"manualTracks") containsObject:item.ratingKey ?: @""]) { done(NO); return; }
-    NSInteger audioID = -1, subID = -1;
+    NSInteger audioID = -1, subID = -2;   // -1 audio unchanged, -2 subtitles unchanged
 
     PXStream *audio = item.selectedAudio;
     NSString *lang = wantedAudioLang();
@@ -79,9 +79,9 @@ void PXApplyTrackPreferences(PXItem *item, void (^done)(BOOL changed)) {
         for (PXStream *s in item.subtitleStreams) if (!s.forced && [s.languageTag isEqualToString:subLang]) { wantSub = s; break; }
     }
     if (wantSub && wantSub.streamID != current.streamID) subID = wantSub.streamID;
-    else if (!wantSub && current && [mode isEqual:@"none"]) subID = 0;
+    else if (!wantSub && current && [mode isEqual:@"none"]) subID = -1;
 
-    if (audioID < 0 && subID < 0) { done(NO); return; }
+    if (audioID < 0 && subID == -2) { done(NO); return; }
     PXLog(@"tracks: auto audio=%ld subtitle=%ld for '%@' (lang %@, subtitles %@)", (long)audioID, (long)subID, item.title, lang, mode);
     [item.server selectStreamsForPart:item.part audio:audioID subtitle:subID done:^(id json, NSError *err) {
         done(err == nil);

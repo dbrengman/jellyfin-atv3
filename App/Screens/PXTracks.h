@@ -34,7 +34,8 @@ static inline NSArray *PXAudioRows(PXItem *item, void (^pick)(NSInteger streamID
 static inline NSArray *PXSubtitleRows(PXItem *item, void (^pick)(NSInteger streamID)) {
     NSMutableArray *rows = [NSMutableArray array];
     PXStream *cur = item.selectedSubtitle;
-    PXListRow *none = [PXListRow title:PXL(@"Aucun") value:@"" action:^{ pick(0); }];
+    // -1 = no subtitles (0 is a valid subtitle stream index in Jellyfin).
+    PXListRow *none = [PXListRow title:PXL(@"Aucun") value:@"" action:^{ pick(-1); }];
     none.checked = cur == nil;
     [rows addObject:none];
     for (PXStream *s in item.subtitleStreams) {

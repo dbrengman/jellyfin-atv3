@@ -4,7 +4,7 @@
 # Builds a release locally (the toolchain cannot run on GitHub's runners:
 # iOS 8.4 SDK and ld64-242 from Xcode 6.4 are not redistributable).
 #
-#   scripts/release.sh 1.0.0            checks + build/dist/PlexATV3-1.0.0.tar.gz
+#   scripts/release.sh 1.0.0            checks + build/dist/JellyfinATV3-1.0.0.tar.gz
 #   scripts/release.sh 1.0.0 --publish  same, then tag v1.0.0, push main + tag and
 #                                       create the GitHub release (gh CLI)
 #
@@ -23,7 +23,7 @@ grep -q "^## \[$VERSION\]" CHANGELOG.md || { echo "no '## [$VERSION]' section in
 ! git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null || { echo "tag v$VERSION exists" >&2; exit 1; }
 
 make dist
-ARCHIVE=build/dist/PlexATV3-$VERSION.tar.gz
+ARCHIVE=build/dist/JellyfinATV3-$VERSION.tar.gz
 
 # Release notes: the CHANGELOG section of this version + install steps.
 NOTES=build/dist/notes-$VERSION.md
@@ -36,8 +36,8 @@ Requires a jailbroken Apple TV 3 on software 7.x with an appliance loader
 (beigelist) and SSH access.
 
 \`\`\`sh
-scp PlexATV3-$VERSION.tar.gz root@<apple-tv>:/tmp/
-ssh root@<apple-tv> 'cd /Applications/AppleTV.app/Appliances && rm -rf PlexATV3.frappliance && tar -xzf /tmp/PlexATV3-$VERSION.tar.gz && chown -R root:wheel PlexATV3.frappliance && killall AppleTV'
+scp JellyfinATV3-$VERSION.tar.gz root@<apple-tv>:/tmp/
+ssh root@<apple-tv> 'cd /Applications/AppleTV.app/Appliances && rm -rf JellyfinATV3.frappliance && tar -xzf /tmp/JellyfinATV3-$VERSION.tar.gz && /usr/bin/ldid -S JellyfinATV3.frappliance/JellyfinATV3 && chown -R root:wheel JellyfinATV3.frappliance && killall AppleTV'
 \`\`\`
 
 SHA-256: \`$(cut -d' ' -f1 "$ARCHIVE.sha256")\`
@@ -48,6 +48,6 @@ if [ "$PUBLISH" != --publish ]; then
   exit 0
 fi
 
-git tag -a "v$VERSION" -m "PlexATV3 $VERSION"
+git tag -a "v$VERSION" -m "JellyfinATV3 $VERSION"
 git push origin main "v$VERSION"
-gh release create "v$VERSION" "$ARCHIVE" "$ARCHIVE.sha256" --title "PlexATV3 $VERSION" --notes-file "$NOTES"
+gh release create "v$VERSION" "$ARCHIVE" "$ARCHIVE.sha256" --title "JellyfinATV3 $VERSION" --notes-file "$NOTES"

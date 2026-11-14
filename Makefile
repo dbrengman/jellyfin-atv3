@@ -1,4 +1,5 @@
-# PlexATV3 - native Plex client for the Apple TV 3 (ATV Software 7.x / iOS 8.4, armv7)
+# JellyfinATV3 - native Jellyfin client for the Apple TV 3 (ATV Software 7.x / iOS 8.4, armv7)
+# Forked from PlexATV3 (MIT); see README.md and JELLYFIN-PORT-PLAN.md.
 #
 # Toolchain (see README):
 #   - clang from a current Xcode (compiles armv7 fine),
@@ -8,17 +9,22 @@
 #   make              debug build (SSH dev channel enabled)
 #   make RELEASE=1    release build
 #   make deploy       copy to the Apple TV ($ATV_HOST, see scripts/atv-env.sh)
-#   make dist         clean release build + build/dist/PlexATV3-<version>.tar.gz
+#   make dist         clean release build + build/dist/JellyfinATV3-<version>.tar.gz
 #                     (version: CFBundleShortVersionString in Info.plist)
 
 TOOLCHAIN ?= $(abspath ../toolchain)
 SDK      ?= $(TOOLCHAIN)/iPhoneOS8.4.sdk
 LD64     ?= $(TOOLCHAIN)/bin/ld64-242
+ifeq ($(shell uname -s),Darwin)
 CC       := xcrun clang
+else
+CC       := clang
+endif
+LDID     ?= ldid
 TARGET   := -target armv7-apple-ios8.0 -isysroot $(SDK)
 
-NAME     := PlexATV3
-VERSION  := $(shell /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' App/Resources/Info.plist)
+NAME     := JellyfinATV3
+VERSION  := $(shell /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' App/Resources/Info.plist 2>/dev/null || grep -A1 '<key>CFBundleShortVersionString</key>' App/Resources/Info.plist | sed -n 's:.*<string>\(.*\)</string>.*:\1:p' | head -1)
 DIST     := build/dist/$(NAME)-$(VERSION).tar.gz
 BUNDLE   := build/$(NAME).frappliance
 SRCS     := $(wildcard Kit/*/*.m App/*/*.m)
@@ -45,7 +51,8 @@ build/obj/%.o: %.m $(HDRS)
 $(BUNDLE)/$(NAME): $(OBJS) App/Resources/Info.plist
 	@mkdir -p $(BUNDLE)/Fonts
 	$(CC) $(LDFLAGS) $(OBJS) -o $@
-	ldid -S $@
+	@if command -v $(LDID) >/dev/null 2>&1; then $(LDID) -S $@; \
+	 else echo "ldid not found: sign the binary on the device (ldid -S $(NAME))"; fi
 	cp -R App/Resources/* $(BUNDLE)/
 	cp Kit/Resources/Fonts/* $(BUNDLE)/Fonts/
 
@@ -57,8 +64,9 @@ dist:
 	$(MAKE) clean
 	$(MAKE) RELEASE=1
 	@mkdir -p build/dist
-	COPYFILE_DISABLE=1 tar --no-xattrs -C build -czf $(DIST) $(NAME).frappliance
-	@cd build/dist && shasum -a 256 $(notdir $(DIST)) | tee $(notdir $(DIST)).sha256
+	COPYFILE_DISABLE=1 tar --no-xattrs -C build -czf $(DIST) $(NAME).frappliance 2>/dev/null || \
+	  tar -C build -czf $(DIST) $(NAME).frappliance
+	@cd build/dist && (command -v shasum >/dev/null 2>&1 && shasum -a 256 $(notdir $(DIST)) || sha256sum $(notdir $(DIST))) | tee $(notdir $(DIST)).sha256
 
 clean:
 	rm -rf build

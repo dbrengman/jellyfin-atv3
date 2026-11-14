@@ -331,20 +331,35 @@ static __weak PXPlayerScreen *gCurrentPlayer;   // for remote control (Companion
     _pendingSeek = -1;
     _errorsLogged = 0;
     _lastKnownPos = offset;
-    PXLog(@"player: '%@' %@ at %.0f s (version %ld)", self.item.title, _directPlay ? @"DIRECT PLAY" : @"TRANSCODE", offset, (long)self.item.mediaIndex);
+    PXLog(@"player: '%@' %@ at %.0f s (version %ld) audio=%@ subtitle=%@", self.item.title, _directPlay ? @"DIRECT PLAY" : @"TRANSCODE", offset, (long)self.item.mediaIndex,
+          PXShortTrack(self.item.selectedAudio), PXShortTrack(self.item.selectedSubtitle));
     PXSetText(_mode, [NSString stringWithFormat:@"%@ · %@", self.item.mediaSummary, pb[@"mode"] ?: @""]);
+#ifdef DEBUG
+    NSString *u = [pb[@"url"] absoluteString];
+    NSRange tr = [u rangeOfString:@"api_key="];
+    if (tr.location != NSNotFound) {
+        NSRange rest = NSMakeRange(NSMaxRange(tr), u.length - NSMaxRange(tr));
+        NSRange amp = [u rangeOfString:@"&" options:0 range:rest];
+        NSUInteger end = amp.location == NSNotFound ? u.length : amp.location;
+        u = [u stringByReplacingCharactersInRange:NSMakeRange(NSMaxRange(tr), end - NSMaxRange(tr)) withString:@"REDACTED"];
+    }
+    PXLog(@"player: url %@", u);
+#endif
 
     AVPlayerItem *pi = [AVPlayerItem playerItemWithURL:pb[@"url"]];
-    if (!_player) {
-        _player = [AVPlayer playerWithPlayerItem:pi];
-        _player.volume = [self storedVolume];
-        _videoLayer.player = _player;
-    } else {
-        [_player replaceCurrentItemWithPlayerItem:pi];
+    // iOS 8 AVPlayer sometimes fails (-11800) to replace an HLS item while the
+    // old one is still attached (stream changes mid-playback). Rebuild it.
+    if (_player) {
+        [_player pause];
+        _videoLayer.player = nil;
+        _player = nil;
     }
-    // A transcode started at offset N is timestamped from N (measured), a
-    // direct play starts at 0: seek once ready.
-    if (_directPlay && offset > 1) [pi seekToTime:CMTimeMakeWithSeconds(offset, 600)];
+    _player = [AVPlayer playerWithPlayerItem:pi];
+    _player.volume = [self storedVolume];
+    _videoLayer.player = _player;
+    // Jellyfin starts every HLS transcode at zero (StartTimeTicks=0), like a
+    // direct play: seek once the item is ready.
+    if (offset > 1) _pendingSeek = offset;
     if (_endObserver) [[NSNotificationCenter defaultCenter] removeObserver:_endObserver];
     __weak PXPlayerScreen *weak = self;
     _endObserver = [[NSNotificationCenter defaultCenter] addObserverForName:AVPlayerItemDidPlayToEndTimeNotification object:pi
@@ -384,7 +399,15 @@ static __weak PXPlayerScreen *gCurrentPlayer;   // for remote control (Companion
 
 - (void)fail:(NSString *)message {
     _failed = YES;
-    PXLog(@"player: FAILED %@", message);
+    AVPlayerItem *pi = _player.currentItem;
+    NSError *e = pi.error ?: _player.error;
+    PXLog(@"player: FAILED %@ domain=%@ code=%ld", message, e.domain, (long)e.code);
+#ifdef DEBUG
+    if (e.userInfo.count) PXLog(@"player: error userInfo %@", e.userInfo);
+    for (AVPlayerItemErrorLogEvent *ev in pi.errorLog.events)
+        PXLog(@"player: errorlog %ld %@ %@ uri=%@", (long)ev.errorStatusCode, ev.errorDomain, ev.errorComment,
+              [ev.URI componentsSeparatedByString:@"?"].firstObject);
+#endif
     PXSetText(_center, PXLF(@"Lecture impossible\n%@", message));
     PXNoAnim(^{ self->_spinner.hidden = YES; });
     [self showOSD:YES];
@@ -612,7 +635,7 @@ static __weak PXPlayerScreen *gCurrentPlayer;   // for remote control (Companion
     PXListRow *ha = [PXListRow title:PXL(@"AUDIO") value:@"" action:nil];
     ha.enabled = NO;
     [rows addObject:ha];
-    [rows addObjectsFromArray:PXAudioRows(it, ^(NSInteger sid) { [weak changeAudio:sid subtitle:-1]; })];
+    [rows addObjectsFromArray:PXAudioRows(it, ^(NSInteger sid) { [weak changeAudio:sid subtitle:-2]; })];
     PXListRow *hs = [PXListRow title:PXL(@"SOUS-TITRES") value:@"" action:nil];
     hs.enabled = NO;
     [rows addObject:hs];
@@ -651,6 +674,7 @@ static __weak PXPlayerScreen *gCurrentPlayer;   // for remote control (Companion
 // Persist the choice on the server, then restart the stream at the same
 // position so the server applies it (remux / transcode / burned subtitles).
 - (void)changeAudio:(NSInteger)audioID subtitle:(NSInteger)subtitleID {
+    PXLog(@"player: choose audio=%ld subtitle=%ld", (long)audioID, (long)subtitleID);
     [_overlay close];
     PXMarkTracksManual(self.item.ratingKey);
     double pos = [self position];
@@ -714,7 +738,7 @@ static __weak PXPlayerScreen *gCurrentPlayer;   // for remote control (Companion
 
 - (void)showAudio {
     __weak PXPlayerScreen *weak = self;
-    [self openOverlay:PXL(@"Audio") rows:PXAudioRows(self.item, ^(NSInteger sid) { [weak changeAudio:sid subtitle:-1]; })];
+    [self openOverlay:PXL(@"Audio") rows:PXAudioRows(self.item, ^(NSInteger sid) { [weak changeAudio:sid subtitle:-2]; })];
 }
 
 - (void)showSubtitles {

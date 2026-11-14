@@ -107,16 +107,7 @@ static BOOL gFocusLanguage;           // set across the rebuild after a language
             PXSettingSet(@"themeMusic", @([PXSettingGet(@"themeMusic") isEqual:@NO]));
             [weak rebuildKeepingFocus];
         }],
-        [PXListRow title:PXL(@"Contrôle depuis l'app Plex") value:[PXCompanion enabled] ? PXL(@"Activé") : PXL(@"Désactivé") action:^{
-            BOOL on = ![PXCompanion enabled];
-            PXSettingSet(@"companion", @(on));
-            if (on) [[PXCompanion shared] start]; else [[PXCompanion shared] stop];
-            PXSettingsScreen *me = weak;
-            NSInteger focus = me->_list.focusIndex;
-            [me buildMain];
-            me->_list.focusIndex = focus;
-        }],
-        [PXListRow title:PXL(@"Se déconnecter de plex.tv") value:@"" action:^{
+        [PXListRow title:PXL(@"Se déconnecter de Jellyfin") value:@"" action:^{
             [[PXPlex shared] signOut];
             [weak pop];
         }],
@@ -131,7 +122,7 @@ static BOOL gFocusLanguage;           // set across the rebuild after a language
                                : (https ? PXL(@"directe chiffrée (HTTPS)") : PXL(@"directe (HTTP)"));
         conn = v6 ? PXLF(@"%@ en IPv6", kind) : kind;
     }
-    NSString *text = PXLF(@"Connexion : %@\n\nQualité : débit maximum demandé au serveur quand il transcode (H.265/4K → H.264 1080p). Baissez-le si la lecture saccade.\n\nPlex pour Apple TV 3, version %@",
+    NSString *text = PXLF(@"Connexion : %@\n\nQualité : débit maximum demandé au serveur quand il transcode (H.265/4K → H.264 1080p). Baissez-le si la lecture saccade.\n\nJellyfin pour Apple TV 3, version %@",
                       conn,
                       [[NSBundle bundleForClass:[self class]] objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
     PXSetText(_info, text);
@@ -212,7 +203,7 @@ static BOOL gFocusLanguage;           // set across the rebuild after a language
         PXSettingsScreen *me = weak;
         if (!me || !me->_pickingServer) return;
         NSMutableArray *rows = [NSMutableArray array];
-        NSString *current = PXSettingGet(@"serverId");
+        NSString *current = PXSettingGet(@"jf.serverId");
         for (NSDictionary *s in servers) {
             NSString *who = [s[@"owned"] boolValue] ? @"" : (s[@"sourceTitle"] ?: PXL(@"partagé"));
             NSString *twin = PXServerTwinLabel(s, servers);

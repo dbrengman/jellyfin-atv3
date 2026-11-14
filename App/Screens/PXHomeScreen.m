@@ -67,6 +67,17 @@ static const CGFloat kTabsY = 44, kHeroY = 150, kShelvesHeroY = 560, kShelvesTop
             if (!me || me.server) return;
             me->_askedServers = NO;
             me->_tabsSignature = nil;
+            // Signed out from the embedded settings tab: back to Accueil and
+            // ask for a new link (the settings tab cannot pop itself).
+            if (![PXPlex shared].isLinked) {
+                if (me->_shownTab != 0) { me->_tabIndex = 0; [me showTab:0]; }
+                me->_tabsFocused = YES;
+                if (!me->_askedLink) {
+                    me->_askedLink = YES;
+                    [me push:PXLinkScreenNew(^{ [me reload]; })];
+                }
+                return;
+            }
             [me reloadAll];
         }];
         _ambient = [[PXAmbientLayer alloc] initWithFrame:self.layer.bounds style:PXAmbientHome];
@@ -267,7 +278,6 @@ static CALayer *badgePill(NSString *text, CGFloat x) {
     }
     if ([self showsServersTab]) [defs addObject:@{ @"title": PXL(@"Serveurs"), @"make": ^PXScreen *{ return PXServerListScreenNew(YES); } }];
     if (!self.server) {
-        [defs addObject:@{ @"title": PXL(@"Découvrir"), @"make": ^PXScreen *{ return PXDiscoverScreenNew(); } }];
         [defs addObject:@{ @"title": PXL(@"Rechercher"), @"make": ^PXScreen *{ return PXSearchScreenNew(YES); } }];
         [defs addObject:@{ @"title": PXL(@"Réglages"), @"make": ^PXScreen *{ return PXSettingsScreenNew(YES); } }];
     }
@@ -427,7 +437,7 @@ static CALayer *badgePill(NSString *text, CGFloat x) {
     PXSetText(_clock, PXWallClock([NSDate date]));
     PXPlex *plex = [PXPlex shared];
     if (!plex.isLinked) {
-        PXSetText(_status, PXL(@"Associez cette Apple TV à votre compte Plex."));
+        PXSetText(_status, PXL(@"Associez cette Apple TV à votre serveur Jellyfin."));
         if (!_askedLink) {
             _askedLink = YES;
             __weak PXHomeScreen *weak = self;
@@ -495,7 +505,7 @@ static CALayer *badgePill(NSString *text, CGFloat x) {
     __weak PXHomeScreen *weak = self;
     if (!tabsServer) {
         // Linked but no server known yet (plex.tv not answered): ask plex.tv.
-        if (!retry) { _loading = NO; PXSetText(_status, PXL(@"Aucun serveur Plex sur ce compte.")); return; }
+        if (!retry) { _loading = NO; PXSetText(_status, PXL(@"Aucun serveur Jellyfin sur ce compte.")); return; }
         PXSetText(_status, PXL(@"Recherche des serveurs…"));
         [plex reconnect:^(id conn, NSError *e) { [weak loadRetrying:NO]; }];
         return;
@@ -539,7 +549,7 @@ static CALayer *badgePill(NSString *text, CGFloat x) {
 - (NSArray *)videoSections:(NSDictionary *)mc {
     NSMutableArray *sections = [NSMutableArray array];
     for (NSDictionary *d in mc[@"Directory"])
-        if ([@[ @"movie", @"show", @"artist", @"photo" ] containsObject:d[@"type"] ?: @""]) [sections addObject:d];
+        if ([@[ @"movie", @"show", @"collection", @"artist", @"photo" ] containsObject:d[@"type"] ?: @""]) [sections addObject:d];
     return sections;
 }
 

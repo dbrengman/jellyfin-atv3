@@ -5,17 +5,17 @@
 	<key>BLForceLegacyNav</key>
 	<false/>
 	<key>CFBundleExecutable</key>
-	<string>PlexATV3</string>
+	<string>JellyfinATV3</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.plexatv3.frontrow.appliance</string>
+	<string>com.jellyfinatv3.frontrow.appliance</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>PlexATV3</string>
+	<string>JellyfinATV3</string>
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.2.0</string>
+	<string>0.1.0</string>
 	<key>CFBundleSignature</key>
 	<string>fnrw</string>
 	<key>CFBundleSupportedPlatforms</key>
@@ -23,11 +23,11 @@
 		<string>iPhoneOS</string>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>1.2.0</string>
+	<string>0.1.0</string>
 	<key>FRApplianceDataSourceType</key>
 	<string>All</string>
 	<key>FRApplianceName</key>
-	<string>Plex</string>
+	<string>Jellyfin</string>
 	<key>FRAppliancePreferedOrderValue</key>
 	<integer>1</integer>
 	<key>FRHideIfNoCategories</key>

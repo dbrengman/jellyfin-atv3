@@ -19,9 +19,9 @@
 "Accueil" = "Home";
 "Ajouts récents" = "Recently Added";
 "Anglais" = "English";
-"Associez cette Apple TV à votre compte Plex." = "Link this Apple TV to your Plex account.";
-"Associez votre compte Plex" = "Link Your Plex Account";
-"Aucun serveur Plex sur ce compte." = "No Plex server on this account.";
+"Associez cette Apple TV à votre serveur Jellyfin." = "Link this Apple TV to your Jellyfin server.";
+"Associez votre compte Jellyfin" = "Link Your Jellyfin Account";
+"Aucun serveur Jellyfin sur ce compte." = "No Jellyfin server on this account.";
 "Aucun serveur sur ce compte" = "No server on this account";
 "Aucun serveur" = "No server";
 "aucun" = "none";
@@ -37,9 +37,9 @@
 "chiffrée (HTTPS)" = "encrypted (HTTPS)";
 "Clavier" = "Keyboard";
 "Coche au moins un serveur" = "Check at least one server";
-"Comme mon compte Plex" = "Same as my Plex account";
+"Comme mon compte Jellyfin" = "Same as my Jellyfin account";
 "Compte associé. Recherche du serveur…" = "Account linked. Looking for server…";
-"Connexion : %@\n\nQualité : débit maximum demandé au serveur quand il transcode (H.265/4K → H.264 1080p). Baissez-le si la lecture saccade.\n\nPlex pour Apple TV 3, version %@" = "Connection: %@\n\nQuality: maximum bitrate requested from the server when it transcodes (H.265/4K → H.264 1080p). Lower it if playback stutters.\n\nPlex for Apple TV 3, version %@";
+"Connexion : %@\n\nQualité : débit maximum demandé au serveur quand il transcode (H.265/4K → H.264 1080p). Baissez-le si la lecture saccade.\n\nJellyfin pour Apple TV 3, version %@" = "Connection: %@\n\nQuality: maximum bitrate requested from the server when it transcodes (H.265/4K → H.264 1080p). Lower it if playback stutters.\n\nJellyfin for Apple TV 3, version %@";
 "Connexion à %@…" = "Connecting to %@…";
 "Continuer à regarder" = "Continue Watching";
 "Converti par le serveur" = "Transcoded by server";
@@ -97,7 +97,7 @@
 "Réglages" = "Settings";
 "Saisons" = "Seasons";
 "Sans sous-titres" = "No Subtitles";
-"Se déconnecter de plex.tv" = "Sign out of plex.tv";
+"Se déconnecter de Jellyfin" = "Sign out of Jellyfin";
 "Serveur" = "Server";
 "Serveurs sur l'accueil" = "Servers on Home";
 "Serveurs à afficher" = "Servers to Show";
@@ -164,7 +164,7 @@
 "À suivre : %@" = "Up next: %@";
 
 /* Companion */
-"Contrôle depuis l'app Plex" = "Control from the Plex App";
+"Contrôle depuis l'app Jellyfin" = "Control from the Jellyfin App";
 "Activé" = "On";
 "Désactivé" = "Off";
 
@@ -216,3 +216,19 @@
 /* Episode page */
 "Saison %ld" = "Season %ld";
 "Voir la série" = "Go to Show";
+
+/* Jellyfin link screen */
+"Connecter Jellyfin" = "Connect Jellyfin";
+"Adresse du serveur Jellyfin" = "Jellyfin Server Address";
+"Saisissez l'adresse du serveur." = "Enter the server address.";
+"Connexion au serveur…" = "Connecting to server…";
+"Serveur injoignable : %@" = "Server unreachable: %@";
+"%@ : saisissez le code ci-dessous dans Jellyfin." = "%@: enter the code below in Jellyfin.";
+"Jellyfin, Tableau de bord → Quick Connect : saisissez ce code, puis validez." = "Jellyfin Dashboard → Quick Connect: enter this code, then approve it.";
+"Exemple : http://192.168.1.20:8096" = "Example: http://192.168.1.20:8096";
+"Quick Connect indisponible : %@" = "Quick Connect unavailable: %@";
+"En attente de la validation dans Jellyfin…" = "Waiting for approval in Jellyfin…";
+"Code accepté, connexion…" = "Code accepted, connecting…";
+"Connexion refusée : %@" = "Connection refused: %@";
+"Connecté." = "Connected.";
+"Aucun serveur Jellyfin" = "No Jellyfin server";

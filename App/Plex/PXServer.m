@@ -3,24 +3,59 @@
 #import "PXLog.h"
 #import "PXLocalize.h"
 #import "PXItem.h"
+#import "JFClient.h"
+#import "JFModel.h"
 
-// HTTP helpers shared with PXPlex (one URL session, TLS handling, headers).
-@interface PXPlex (HTTP)
-- (void)request:(NSString *)method url:(NSString *)url token:(NSString *)token timeout:(NSTimeInterval)timeout done:(PXJSONBlock)done;
-- (void)request:(NSString *)method url:(NSString *)url token:(NSString *)token headers:(NSDictionary *)extra
-        timeout:(NSTimeInterval)timeout done:(PXJSONBlock)done;
-- (NSString *)plexQuery:(NSString *)token;
-- (void)serverDidConnect:(PXServer *)server;
-@end
+// PXServer keeps its Plex-shaped API: the screens (and PXItem) still ask for
+// /library/sections/… and get MediaContainer dictionaries. Every request is
+// translated here to a Jellyfin endpoint and every BaseItemDto is mapped by
+// JFModel. Playback URLs are built client-side; PlaybackInfo is not needed.
 
-// Lower is better: direct HTTPS, direct HTTP, then relay (bandwidth-limited).
-static int connectionRank(NSDictionary *c) {
-    int rank = 0;
-    if ([c[@"relay"] boolValue]) rank += 100;
-    if (![c[@"protocol"] isEqualToString:@"https"]) rank += 10;
-    if ([c[@"IPv6"] boolValue]) rank += 1;
-    return rank;
+static NSError *jfError(NSInteger code, NSString *message) {
+    return [NSError errorWithDomain:@"Jellyfin" code:code userInfo:@{ NSLocalizedDescriptionKey: message ?: @"Erreur Jellyfin" }];
 }
+
+static NSDictionary *parseQuery(NSString *qs) {
+    NSMutableDictionary *q = [NSMutableDictionary dictionary];
+    for (NSString *pair in [qs componentsSeparatedByString:@"&"]) {
+        if (!pair.length) continue;
+        NSRange eq = [pair rangeOfString:@"="];
+        NSString *k = eq.location == NSNotFound ? pair : [pair substringToIndex:eq.location];
+        NSString *v = eq.location == NSNotFound ? @"" : [pair substringFromIndex:NSMaxRange(eq)];
+        v = [v stringByReplacingOccurrencesOfString:@"+" withString:@" "];
+        v = [v stringByRemovingPercentEncoding] ?: v;
+        k = [k stringByRemovingPercentEncoding] ?: k;
+        if (k.length) q[k] = v;
+    }
+    return q;
+}
+
+static NSArray *itemsOf(id json) {
+    if ([json isKindOfClass:[NSDictionary class]]) {
+        id items = json[@"Items"];
+        return [items isKindOfClass:[NSArray class]] ? items : @[];
+    }
+    return [json isKindOfClass:[NSArray class]] ? json : @[];
+}
+
+static NSInteger totalOf(id json) {
+    if ([json isKindOfClass:[NSDictionary class]] && json[@"TotalRecordCount"])
+        return [json[@"TotalRecordCount"] integerValue];
+    return (NSInteger)itemsOf(json).count;
+}
+
+static NSDictionary *hub(NSString *identifier, NSString *title, NSString *type, NSArray *items) {
+    NSArray *list = items ?: @[];
+    return @{ @"hubIdentifier": identifier ?: @"", @"title": title ?: @"", @"type": type ?: @"mixed",
+              @"size": @(list.count), @"Metadata": list };
+}
+
+static NSDictionary *hubsContainer(NSArray *hubs) {
+    NSArray *list = hubs ?: @[];
+    return [@{ @"size": @(list.count), @"totalSize": @(list.count), @"offset": @0, @"Hub": list } mutableCopy];
+}
+
+static NSDictionary *emptyContainer(void) { return JFContainer(@[], 0, 0); }
 
 // Tag every item / section dictionary of a response with its server.
 static void tagServer(id obj, NSString *serverID) {
@@ -36,169 +71,661 @@ static void tagServer(id obj, NSString *serverID) {
     }
 }
 
+static NSString *sectionPlexType(NSString *collectionType) {
+    if ([collectionType isEqual:@"movies"]) return @"movie";
+    if ([collectionType isEqual:@"tvshows"]) return @"show";
+    if ([collectionType isEqual:@"boxsets"]) return @"collection";
+    if ([collectionType isEqual:@"music"]) return @"artist";
+    if ([collectionType isEqual:@"photos"]) return @"photo";
+    if ([collectionType isEqual:@"homevideos"]) return @"movie";
+    if ([collectionType isEqual:@"musicvideos"]) return @"movie";
+    return nil;
+}
+
+static NSString *sectionItemTypes(NSString *collectionType) {
+    if ([collectionType isEqual:@"movies"]) return @"Movie";
+    if ([collectionType isEqual:@"tvshows"]) return @"Series";
+    if ([collectionType isEqual:@"boxsets"]) return @"BoxSet";
+    if ([collectionType isEqual:@"music"]) return @"MusicAlbum";
+    if ([collectionType isEqual:@"photos"]) return @"PhotoAlbum";
+    if ([collectionType isEqual:@"homevideos"]) return @"Video";
+    if ([collectionType isEqual:@"musicvideos"]) return @"MusicVideo";
+    return @"Movie,Series,Episode,BoxSet";
+}
+
+static NSString *typeItemTypes(NSString *plexType) {
+    if ([plexType isEqual:@"8"]) return @"MusicArtist";
+    if ([plexType isEqual:@"9"]) return @"MusicAlbum";
+    if ([plexType isEqual:@"10"]) return @"Audio";
+    if ([plexType isEqual:@"13"]) return @"PhotoAlbum";
+    if ([plexType isEqual:@"14"]) return @"Photo";
+    return nil;
+}
+
+static NSString *expandDecade(NSString *decade) {
+    NSInteger d = [decade integerValue];
+    if (d <= 0) return decade;
+    d = (d / 10) * 10;
+    NSMutableArray *years = [NSMutableArray array];
+    for (NSInteger y = d; y < d + 10; y++) [years addObject:[@(y) stringValue]];
+    return [years componentsJoinedByString:@","];
+}
+
 @implementation PXServer {
     NSDictionary *_resource;
-    NSString *_uri;
-    NSMutableArray *_waiting;    // connect callbacks while probing
+    NSMutableDictionary *_sessions;     // itemId -> PlaySessionId
+    NSMutableDictionary *_methods;      // itemId -> DirectPlay / Transcode
+    NSMutableDictionary *_mediaSources; // itemId -> MediaSourceId
+    NSMutableSet *_started;             // itemIds already reported to /Sessions/Playing
 }
 
 - (instancetype)initWithResource:(NSDictionary *)resource {
     if ((self = [super init])) {
-        _resource = resource;
-        // Last working address, so the app starts without probing.
-        NSDictionary *uris = PXSettingGet(@"serverURIs");
-        _uri = [uris isKindOfClass:[NSDictionary class]] ? uris[self.identifier] : nil;
+        _resource = resource ?: @{};
+        _sessions = [NSMutableDictionary dictionary];
+        _methods = [NSMutableDictionary dictionary];
+        _mediaSources = [NSMutableDictionary dictionary];
+        _started = [NSMutableSet set];
     }
     return self;
 }
 
 - (instancetype)initOnlineProvider:(NSString *)baseURL identifier:(NSString *)identifier name:(NSString *)name {
-    if ((self = [super init])) {
-        _resource = @{ @"clientIdentifier": identifier, @"name": name, @"owned": @NO, @"presence": @YES };
-        _uri = baseURL;
-        _provider = YES;
-    }
-    return self;
+    return [self initWithResource:@{ @"clientIdentifier": identifier ?: @"online", @"name": name ?: @"Jellyfin",
+                                     @"owned": @NO, @"presence": @YES, @"connections": baseURL ? @[ @{ @"uri": baseURL } ] : @[] }];
 }
 
-- (void)updateResource:(NSDictionary *)resource { _resource = resource; }
+- (void)updateResource:(NSDictionary *)resource { if (resource) _resource = resource; }
 
-- (NSDictionary *)resource { return _resource; }
-- (NSString *)identifier { return _resource[@"clientIdentifier"]; }
-- (NSString *)name { return _resource[@"name"] ?: @"Serveur"; }
-- (NSString *)sourceTitle { return [_resource[@"sourceTitle"] isKindOfClass:[NSString class]] ? _resource[@"sourceTitle"] : nil; }
-- (BOOL)owned { return [_resource[@"owned"] boolValue]; }
-- (BOOL)online { return [_resource[@"presence"] boolValue]; }
-- (NSString *)token { return _resource[@"accessToken"] ?: PXSettingGet(@"authToken"); }
-- (NSString *)uri { return _uri; }
-- (BOOL)connected { return _uri != nil; }
+- (NSDictionary *)resource {
+    NSMutableDictionary *r = [_resource mutableCopy] ?: [NSMutableDictionary dictionary];
+    r[@"clientIdentifier"] = self.identifier;
+    r[@"name"] = self.name;
+    r[@"owned"] = @YES;
+    r[@"presence"] = @YES;
+    if (self.token.length) r[@"accessToken"] = self.token;
+    if (self.uri.length) r[@"connections"] = @[ @{ @"uri": self.uri,
+        @"protocol": [self.uri hasPrefix:@"https://"] ? @"https" : @"http" } ];
+    return r;
+}
 
-- (NSString *)description { return [NSString stringWithFormat:@"<PXServer %@ %@>", self.name, _uri ?: @"(not connected)"]; }
+- (NSString *)identifier {
+    NSString *sid = [JFClient shared].serverId;
+    if (sid.length) return sid;
+    NSString *rid = _resource[@"clientIdentifier"];
+    return [rid isKindOfClass:[NSString class]] && rid.length ? rid : @"jellyfin";
+}
+
+- (NSString *)name {
+    NSString *n = _resource[@"name"];
+    if ([n isKindOfClass:[NSString class]] && n.length) return n;
+    return [JFClient shared].serverName ?: @"Jellyfin";
+}
+
+- (NSString *)sourceTitle {
+    NSString *s = _resource[@"sourceTitle"];
+    return [s isKindOfClass:[NSString class]] && s.length ? s : nil;
+}
+
+- (BOOL)owned { return YES; }
+- (BOOL)online { return YES; }
+- (BOOL)provider { return NO; }
+- (NSString *)token { return [JFClient shared].token; }
+- (NSString *)uri { return [JFClient shared].serverURL; }
+- (BOOL)connected { return [JFClient shared].configured; }
+
+- (NSString *)description {
+    return [NSString stringWithFormat:@"<PXServer %@ %@>", self.name, self.uri ?: @"(not connected)"];
+}
 
 #pragma mark - Connection
 
 - (void)connect:(PXJSONBlock)done {
-    if (_uri) { done(@{ @"uri": _uri }, nil); return; }
-    if (_waiting) { [_waiting addObject:[done copy]]; return; }
-    _waiting = [NSMutableArray arrayWithObject:[done copy]];
-    [self probe];
+    if (!self.connected) {
+        if (done) done(nil, jfError(2, PXL(@"Adresse du serveur absente")));
+        return;
+    }
+    [[JFClient shared] fetchPublicInfo:^(id json, NSError *err) {
+        [[JFClient shared] ensureViews:^{
+            if (done) done(@{ @"uri": self.uri ?: @"" }, err);
+        }];
+    }];
 }
 
 - (void)reconnect:(PXJSONBlock)done {
-    _uri = nil;
     [self connect:done];
 }
 
-- (void)finishConnect:(NSDictionary *)best {
-    NSArray *blocks = _waiting;
-    _waiting = nil;
-    NSError *err = nil;
-    if (best) {
-        _uri = best[@"uri"];
-        NSMutableDictionary *uris = [PXSettingGet(@"serverURIs") mutableCopy] ?: [NSMutableDictionary dictionary];
-        uris[self.identifier] = _uri;
-        PXSettingSet(@"serverURIs", uris);
-        PXLog(@"plex: using %@ for %@", _uri, self.name);
-        [[PXPlex shared] serverDidConnect:self];
-    } else {
-        err = [NSError errorWithDomain:@"PXPlex" code:2 userInfo:@{ NSLocalizedDescriptionKey: PXLF(@"%@ injoignable", self.name) }];
-    }
-    for (PXJSONBlock b in blocks) b(best, err);
-}
-
-// Probe every published connection, keep the best working one.
-- (void)probe {
-    NSArray *conns = [_resource[@"connections"] isKindOfClass:[NSArray class]] ? _resource[@"connections"] : @[];
-    if (!conns.count) { [self finishConnect:nil]; return; }
-    __block NSInteger pending = conns.count;
-    __block NSDictionary *best = nil;
-    __block BOOL finished = NO;
-    __weak PXServer *weak = self;
-    void (^finish)(void) = ^{
-        if (finished) return;
-        finished = YES;
-        [weak finishConnect:best];
-    };
-    NSString *token = self.token;
-    for (NSDictionary *c in conns) {
-        NSDate *t0 = [NSDate date];
-        [[PXPlex shared] request:@"GET" url:[c[@"uri"] stringByAppendingString:@"/identity"] token:token timeout:8 done:^(id json, NSError *err) {
-            PXLog(@"plex: probe %@ -> %@ (%.0f ms)", c[@"uri"], err ? err.localizedDescription : @"OK", -[t0 timeIntervalSinceNow] * 1000);
-            if (!err && (!best || connectionRank(c) < connectionRank(best))) best = c;
-            // A direct HTTPS connection is good enough: do not wait for slower probes.
-            if (best && connectionRank(best) < 10) finish();
-            if (--pending == 0) finish();
-        }];
-    }
-}
-
-#pragma mark - PMS
-
-- (NSString *)plexQuery { return [[PXPlex shared] plexQuery:self.token]; }
-
-- (void)request:(NSString *)method path:(NSString *)path timeout:(NSTimeInterval)timeout headers:(NSDictionary *)headers done:(PXJSONBlock)done {
-    __weak PXServer *weak = self;
-    void (^run)(void) = ^{
-        PXServer *me = weak;
-        if (!me) return;
-        [[PXPlex shared] request:method url:[me->_uri stringByAppendingString:path] token:me.token headers:headers timeout:timeout done:done];
-    };
-    if (_uri) { run(); return; }
-    [self connect:^(id json, NSError *err) {
-        if (err) { if (done) done(nil, err); return; }
-        run();
-    }];
-}
+#pragma mark - Plex-shaped GET
 
 - (void)get:(NSString *)path done:(PXJSONBlock)done {
-    NSString *sid = self.identifier;
-    [self request:@"GET" path:path timeout:20 headers:nil done:^(id json, NSError *err) {
-        id mc = [json isKindOfClass:[NSDictionary class]] ? json[@"MediaContainer"] : nil;
-        tagServer(mc, sid);
-        done(mc, err);
+    if (!self.connected) {
+        if (done) done(nil, jfError(2, PXL(@"Serveur non configuré")));
+        return;
+    }
+    [self route:path done:^(id json, NSError *err) {
+        if (json) tagServer(json, self.identifier);
+        if (done) done(json, err);
     }];
 }
 
-- (void)put:(NSString *)path done:(PXJSONBlock)done {
-    [self request:@"PUT" path:path timeout:20 headers:nil done:done];
+- (void)route:(NSString *)path done:(PXJSONBlock)done {
+    NSString *p = path;
+    NSDictionary *q = @{};
+    NSRange r = [path rangeOfString:@"?"];
+    if (r.location != NSNotFound) {
+        p = [path substringToIndex:r.location];
+        q = parseQuery([path substringFromIndex:NSMaxRange(r)]);
+    }
+
+    if ([p isEqual:@"/library/sections"]) { [self sections:done]; return; }
+
+    if ([p hasPrefix:@"/library/sections/"]) {
+        NSString *rest = [p substringFromIndex:@"/library/sections/".length];
+        NSArray *c = [rest componentsSeparatedByString:@"/"];
+        NSString *sid = c.firstObject;
+        if (c.count == 2 && [c[1] isEqual:@"all"]) { [self itemsForSection:sid query:q done:done]; return; }
+        if (c.count == 2 && [c[1] isEqual:@"collections"]) { [self collectionsForSection:sid done:done]; return; }
+        if (c.count == 2) { [self filtersForSection:sid kind:c[1] done:done]; return; }
+        done(emptyContainer(), nil); return;
+    }
+
+    if ([p hasPrefix:@"/library/metadata/"]) {
+        NSString *rest = [p substringFromIndex:@"/library/metadata/".length];
+        NSArray *c = [rest componentsSeparatedByString:@"/"];
+        NSString *itemId = c.firstObject;
+        if (c.count == 1) { [self metadataForItem:itemId query:q done:done]; return; }
+        NSString *what = c[1];
+        if ([what isEqual:@"children"]) { [self childrenOfItem:itemId done:done]; return; }
+        if ([what isEqual:@"allLeaves"]) { [self leavesOfItem:itemId done:done]; return; }
+        if ([what isEqual:@"similar"]) { [self similarToItem:itemId done:done]; return; }
+        if ([what isEqual:@"subtitles"] || [what isEqual:@"extras"]) { done(emptyContainer(), nil); return; }
+        done(emptyContainer(), nil); return;
+    }
+
+    if ([p hasPrefix:@"/library/collections/"]) {
+        NSString *rest = [p substringFromIndex:@"/library/collections/".length];
+        NSString *cid = [[rest componentsSeparatedByString:@"/"] firstObject];
+        [self collectionChildren:cid done:done];
+        return;
+    }
+
+    if ([p isEqual:@"/playlists"]) { [self playlists:q done:done]; return; }
+    if ([p hasPrefix:@"/playlists/"]) {
+        NSString *rest = [p substringFromIndex:@"/playlists/".length];
+        NSArray *c = [rest componentsSeparatedByString:@"/"];
+        if (c.count >= 2 && [c[1] isEqual:@"items"]) { [self playlistItems:c.firstObject query:q done:done]; return; }
+        done(emptyContainer(), nil); return;
+    }
+
+    if ([p isEqual:@"/hubs"]) {
+        NSInteger n = [q[@"count"] integerValue];
+        [self hubsWithCount:n > 0 ? n : 12 done:done];
+        return;
+    }
+    if ([p isEqual:@"/hubs/promoted"]) {
+        NSInteger n = [q[@"count"] integerValue];
+        [self promotedHubs:q count:n > 0 ? n : 20 done:done];
+        return;
+    }
+    if ([p isEqual:@"/hubs/search"]) { [self searchHubs:q done:done]; return; }
+    if ([p hasPrefix:@"/hubs/sections"]) { done(hubsContainer(@[]), nil); return; }
+
+    if ([p hasPrefix:@"/:/scrobble"] || [p hasPrefix:@"/:/unscrobble"]) {
+        done(emptyContainer(), nil);
+        return;
+    }
+    if ([p hasPrefix:@"/library/all"]) { done(emptyContainer(), nil); return; }
+
+    PXLog(@"jellyfin: unsupported path %@", p);
+    done(emptyContainer(), nil);
 }
 
-static NSURL *publicImageURL(NSString *url, int w, int h, int blur) {
-    return [NSURL URLWithString:[NSString stringWithFormat:@"https://images.plex.tv/photo?width=%d&height=%d&minSize=1&upscale=1%@&url=%@",
-                                 w, h, blur ? [NSString stringWithFormat:@"&blur=%d", blur] : @"", PXEncode(url)]];
+#pragma mark - Sections
+
+- (void)sections:(PXJSONBlock)done {
+    [[JFClient shared] ensureViews:^{
+        NSMutableArray *dirs = [NSMutableArray array];
+        for (NSDictionary *v in [[JFClient shared] cachedViews]) {
+            if (![v isKindOfClass:[NSDictionary class]]) continue;
+            NSString *ct = [v[@"CollectionType"] isKindOfClass:[NSString class]] ? v[@"CollectionType"] : nil;
+            if (!ct.length) continue;
+            NSString *type = sectionPlexType(ct);
+            if (!type) continue;
+            NSMutableDictionary *d = [NSMutableDictionary dictionary];
+            d[@"key"] = [v[@"Id"] description] ?: @"";
+            d[@"title"] = v[@"Name"] ?: @"";
+            d[@"type"] = type;
+            d[@"librarySectionID"] = d[@"key"];
+            NSString *primary = JFPrimaryImage(v), *art = JFBackdropImage(v);
+            if (primary) d[@"thumb"] = primary;
+            if (art) d[@"art"] = art;
+            [dirs addObject:d];
+        }
+        done(JFDirectoryContainer(dirs), nil);
+    }];
 }
+
+- (void)itemsForSection:(NSString *)sid query:(NSDictionary *)q done:(PXJSONBlock)done {
+    JFClient *c = [JFClient shared];
+    NSString *collection = [c sectionTypeForId:sid];
+    NSMutableDictionary *jq = [NSMutableDictionary dictionary];
+    jq[@"UserId"] = c.userId ?: @"";
+    jq[@"ParentId"] = sid ?: @"";
+    jq[@"Recursive"] = @"true";
+    jq[@"Fields"] = JFFields();
+    jq[@"ImageTypeLimit"] = @"1";
+    jq[@"EnableImageTypes"] = @"Primary,Backdrop,Thumb";
+    NSString *include = typeItemTypes([q[@"type"] description]) ?: sectionItemTypes(collection);
+    if (include.length) jq[@"IncludeItemTypes"] = include;
+
+    NSString *sort = [q[@"sort"] description];
+    if ([sort isEqual:@"titleSort"]) { jq[@"SortBy"] = @"SortName"; jq[@"SortOrder"] = @"Ascending"; }
+    else if ([sort isEqual:@"addedAt:desc"]) { jq[@"SortBy"] = @"DateCreated"; jq[@"SortOrder"] = @"Descending"; }
+    else if ([sort isEqual:@"audienceRating:desc"]) { jq[@"SortBy"] = @"CommunityRating"; jq[@"SortOrder"] = @"Descending"; }
+    else if ([sort isEqual:@"originallyAvailableAt:desc"] || [sort isEqual:@"episode.originallyAvailableAt:desc"]) {
+        jq[@"SortBy"] = @"PremiereDate"; jq[@"SortOrder"] = @"Descending";
+    } else { jq[@"SortBy"] = @"SortName"; jq[@"SortOrder"] = @"Ascending"; }
+
+    if ([q[@"unwatched"] boolValue]) jq[@"Filters"] = @"IsUnplayed";
+    if (q[@"genre"]) jq[@"Genres"] = q[@"genre"];
+    if (q[@"actor"]) jq[@"PersonIds"] = q[@"actor"];
+    if (q[@"label"]) jq[@"Tags"] = q[@"label"];
+    if (q[@"decade"]) jq[@"Years"] = expandDecade([q[@"decade"] description]);
+    NSString *res = [q[@"resolution"] description];
+    if ([res isEqual:@"4K"]) jq[@"MinHeight"] = @"1800";
+    else if ([res isEqual:@"1080"]) { jq[@"MinHeight"] = @"1000"; jq[@"MaxHeight"] = @"1080"; }
+    else if ([res isEqual:@"720"]) { jq[@"MinHeight"] = @"700"; jq[@"MaxHeight"] = @"720"; }
+    else if ([res isEqual:@"480"]) jq[@"MaxHeight"] = @"480";
+
+    NSInteger start = [q[@"X-Plex-Container-Start"] integerValue];
+    NSInteger size = [q[@"X-Plex-Container-Size"] integerValue];
+    if (start > 0) jq[@"StartIndex"] = @(start);
+    if (size > 0) jq[@"Limit"] = @(size);
+
+    [c get:@"/Items" query:jq done:^(id json, NSError *err) {
+        if (![json isKindOfClass:[NSDictionary class]] && err) { done(nil, err); return; }
+        NSArray *items = JFItems(itemsOf(json));
+        done(JFContainer(items, totalOf(json), start), err);
+    }];
+}
+
+- (void)collectionsForSection:(NSString *)sid done:(PXJSONBlock)done {
+    JFClient *c = [JFClient shared];
+    NSDictionary *jq = @{ @"UserId": c.userId ?: @"", @"ParentId": sid ?: @"", @"Recursive": @"true",
+                          @"IncludeItemTypes": @"BoxSet", @"SortBy": @"SortName", @"SortOrder": @"Ascending",
+                          @"Fields": JFFields(), @"ImageTypeLimit": @"1", @"EnableImageTypes": @"Primary,Backdrop,Thumb" };
+    [c get:@"/Items" query:jq done:^(id json, NSError *err) {
+        if (![json isKindOfClass:[NSDictionary class]] && err) { done(nil, err); return; }
+        done(JFContainer(JFItems(itemsOf(json)), totalOf(json), 0), err);
+    }];
+}
+
+- (void)filtersForSection:(NSString *)sid kind:(NSString *)kind done:(PXJSONBlock)done {
+    if ([kind isEqual:@"resolution"]) {
+        NSArray *values = @[ @"4K", @"1080", @"720" ];
+        NSMutableArray *dirs = [NSMutableArray array];
+        for (NSString *v in values) [dirs addObject:@{ @"title": v, @"key": v }];
+        done(JFDirectoryContainer(dirs), nil);
+        return;
+    }
+    if ([kind isEqual:@"label"]) {
+        // Jellyfin tags number in the thousands: not a usable TV list.
+        done(JFDirectoryContainer(@[]), nil);
+        return;
+    }
+    JFClient *c = [JFClient shared];
+    NSString *collection = [c sectionTypeForId:sid];
+    NSMutableDictionary *jq = [NSMutableDictionary dictionary];
+    jq[@"UserId"] = c.userId ?: @"";
+    jq[@"ParentId"] = sid ?: @"";
+    NSString *include = sectionItemTypes(collection);
+    if (include.length) jq[@"IncludeItemTypes"] = include;
+    [c get:@"/Items/Filters2" query:jq done:^(id json, NSError *err) {
+        NSMutableArray *dirs = [NSMutableArray array];
+        if ([json isKindOfClass:[NSDictionary class]]) {
+            if ([kind isEqual:@"genre"]) {
+                for (id g in itemsOf(json[@"Genres"])) {
+                    NSString *s = JFString(g);
+                    if (s.length) [dirs addObject:@{ @"title": s, @"key": s }];
+                }
+            } else if ([kind isEqual:@"decade"]) {
+                NSMutableArray *decades = [NSMutableArray array];
+                for (id y in itemsOf(json[@"Years"])) {
+                    NSInteger year = [y integerValue];
+                    if (year <= 0) continue;
+                    NSInteger decade = (year / 10) * 10;
+                    NSNumber *n = @(decade);
+                    if (![decades containsObject:n]) [decades addObject:n];
+                }
+                [decades sortUsingSelector:@selector(compare:)];
+                for (NSNumber *d in decades)
+                    [dirs addObject:@{ @"title": [d stringValue], @"key": [d stringValue] }];
+            }
+        }
+        done(JFDirectoryContainer(dirs), err);
+    }];
+}
+
+#pragma mark - Metadata
+
+- (void)metadataForItem:(NSString *)itemId query:(NSDictionary *)q done:(PXJSONBlock)done {
+    BOOL extras = q[@"includeExtras"] != nil;
+    BOOL onDeck = q[@"includeOnDeck"] != nil;
+    [self fetchMetadata:itemId extras:extras onDeck:onDeck done:done];
+}
+
+// Metadata of one item, already Plex-shaped (see fetchMetadata). Callers
+// (detail, player, loading screens) use it directly with PXItemWithJSON.
+- (void)metadata:(NSString *)ratingKey done:(PXJSONBlock)done {
+    [self fetchMetadata:ratingKey extras:YES onDeck:NO done:done];
+}
+
+- (void)fetchMetadata:(NSString *)itemId extras:(BOOL)extras onDeck:(BOOL)onDeck done:(PXJSONBlock)done {
+    if (!itemId.length) { done(nil, jfError(4, PXL(@"Élément introuvable"))); return; }
+    JFClient *c = [JFClient shared];
+    NSDictionary *jq = @{ @"UserId": c.userId ?: @"", @"Fields": JFDetailFields() };
+    [c get:[NSString stringWithFormat:@"/Items/%@", itemId] query:jq done:^(id json, NSError *err) {
+        if (![json isKindOfClass:[NSDictionary class]]) {
+            done(nil, err ?: jfError(4, PXL(@"Élément introuvable")));
+            return;
+        }
+        NSMutableDictionary *item = [JFItemDetail(json) mutableCopy];
+        if (!item) { done(nil, jfError(4, PXL(@"Élément introuvable"))); return; }
+
+        void (^finish)(void) = ^{ done(item, nil); };
+        void (^withOnDeck)(void) = ^{
+            BOOL series = [JFString(json[@"Type"]) isEqualToString:@"Series"];
+            if (!onDeck || !series) { finish(); return; }
+            NSDictionary *nq = @{ @"UserId": c.userId ?: @"", @"SeriesId": itemId, @"Limit": @"1", @"Fields": JFFields() };
+            [c get:@"/Shows/NextUp" query:nq done:^(id next, NSError *e2) {
+                NSArray *list = JFItems(itemsOf(next));
+                if (list.count) item[@"OnDeck"] = @{ @"Metadata": list };
+                finish();
+            }];
+        };
+        void (^withExtras)(void) = ^{
+            if (!extras) { withOnDeck(); return; }
+            NSDictionary *eq = @{ @"UserId": c.userId ?: @"" };
+            [c get:[NSString stringWithFormat:@"/Items/%@/SpecialFeatures", itemId] query:eq done:^(id ex, NSError *e3) {
+                NSArray *list = JFItemsDetail(itemsOf(ex));
+                if (list.count) item[@"Extras"] = @{ @"Metadata": list };
+                withOnDeck();
+            }];
+        };
+        [c get:[NSString stringWithFormat:@"/MediaSegments/%@", itemId] query:nil done:^(id seg, NSError *e4) {
+            NSMutableArray *markers = [NSMutableArray array];
+            for (NSDictionary *s in itemsOf(seg)) {
+                if (![s isKindOfClass:[NSDictionary class]]) continue;
+                NSString *t = JFString(s[@"Type"]);
+                NSString *type = [t isEqualToString:@"Intro"] ? @"intro" : ([t isEqualToString:@"Outro"] ? @"credits" : nil);
+                if (!type) continue;
+                [markers addObject:@{ @"type": type,
+                                      @"startTimeOffset": @(JFTicksToMs(s[@"StartTicks"])),
+                                      @"endTimeOffset": @(JFTicksToMs(s[@"EndTicks"])) }];
+            }
+            if (markers.count) item[@"Marker"] = markers;
+            withExtras();
+        }];
+    }];
+}
+
+- (void)childrenOfItem:(NSString *)itemId done:(PXJSONBlock)done {
+    JFClient *c = [JFClient shared];
+    NSDictionary *jq = @{ @"UserId": c.userId ?: @"", @"Fields": @"Type,SeriesId,SeasonId,ChildCount" };
+    [c get:[NSString stringWithFormat:@"/Items/%@", itemId] query:jq done:^(id json, NSError *err) {
+        NSString *type = [json isKindOfClass:[NSDictionary class]] ? JFString(json[@"Type"]) : nil;
+        NSString *seriesId = [json isKindOfClass:[NSDictionary class]] ? JFString(json[@"SeriesId"]) : nil;
+        NSMutableDictionary *q = [NSMutableDictionary dictionary];
+        q[@"UserId"] = c.userId ?: @"";
+        q[@"Fields"] = JFFields();
+        q[@"ImageTypeLimit"] = @"1";
+        q[@"EnableImageTypes"] = @"Primary,Backdrop,Thumb";
+        NSString *path = @"/Items";
+        if ([type isEqualToString:@"Series"]) {
+            path = [NSString stringWithFormat:@"/Shows/%@/Seasons", itemId];
+        } else if ([type isEqualToString:@"Season"] && seriesId.length) {
+            path = [NSString stringWithFormat:@"/Shows/%@/Episodes", seriesId];
+            q[@"SeasonId"] = itemId;
+            q[@"SortBy"] = @"ParentIndexNumber,IndexNumber";
+        } else if ([type isEqualToString:@"BoxSet"]) {
+            q[@"ParentId"] = itemId;
+            q[@"Recursive"] = @"true";
+            q[@"IncludeItemTypes"] = @"Movie,Series,Episode";
+            q[@"SortBy"] = @"SortName";
+        } else if ([type isEqualToString:@"MusicArtist"]) {
+            q[@"ArtistIds"] = itemId;
+            q[@"Recursive"] = @"true";
+            q[@"IncludeItemTypes"] = @"MusicAlbum";
+            q[@"SortBy"] = @"SortName";
+        } else if ([type isEqualToString:@"MusicAlbum"] || [type isEqualToString:@"PhotoAlbum"]) {
+            q[@"ParentId"] = itemId;
+            q[@"SortBy"] = @"ParentIndexNumber,IndexNumber";
+        } else {
+            q[@"ParentId"] = itemId;
+            q[@"Recursive"] = @"false";
+            q[@"SortBy"] = @"SortName";
+        }
+        [c get:path query:q done:^(id list, NSError *e2) {
+            if (![list isKindOfClass:[NSDictionary class]] && e2) { done(nil, e2); return; }
+            NSArray *items = JFItems(itemsOf(list));
+            done(JFContainer(items, totalOf(list), 0), e2);
+        }];
+    }];
+}
+
+- (void)leavesOfItem:(NSString *)itemId done:(PXJSONBlock)done {
+    JFClient *c = [JFClient shared];
+    NSDictionary *jq = @{ @"UserId": c.userId ?: @"", @"Fields": @"Type,SeriesId" };
+    [c get:[NSString stringWithFormat:@"/Items/%@", itemId] query:jq done:^(id json, NSError *err) {
+        NSString *type = [json isKindOfClass:[NSDictionary class]] ? JFString(json[@"Type"]) : nil;
+        NSString *seriesId = [json isKindOfClass:[NSDictionary class]] ? JFString(json[@"SeriesId"]) : itemId;
+        NSMutableDictionary *q = [NSMutableDictionary dictionary];
+        q[@"UserId"] = c.userId ?: @"";
+        q[@"Fields"] = JFFields();
+        q[@"SortBy"] = @"ParentIndexNumber,IndexNumber";
+        NSString *path = @"/Items";
+        if ([type isEqualToString:@"Series"] || [type isEqualToString:@"Season"]) {
+            path = [NSString stringWithFormat:@"/Shows/%@/Episodes", ([type isEqualToString:@"Series"] ? itemId : seriesId)];
+            if ([type isEqualToString:@"Season"]) q[@"SeasonId"] = itemId;
+        } else {
+            q[@"ParentId"] = itemId;
+            q[@"Recursive"] = @"true";
+            q[@"IncludeItemTypes"] = @"Episode";
+        }
+        [c get:path query:q done:^(id list, NSError *e2) {
+            if (![list isKindOfClass:[NSDictionary class]] && e2) { done(nil, e2); return; }
+            done(JFContainer(JFItems(itemsOf(list)), totalOf(list), 0), e2);
+        }];
+    }];
+}
+
+- (void)similarToItem:(NSString *)itemId done:(PXJSONBlock)done {
+    JFClient *c = [JFClient shared];
+    NSDictionary *q = @{ @"UserId": c.userId ?: @"", @"Limit": @"20", @"Fields": JFFields() };
+    [c get:[NSString stringWithFormat:@"/Items/%@/Similar", itemId] query:q done:^(id json, NSError *err) {
+        if (![json isKindOfClass:[NSDictionary class]] && err) { done(nil, err); return; }
+        done(JFContainer(JFItems(itemsOf(json)), totalOf(json), 0), err);
+    }];
+}
+
+- (void)collectionChildren:(NSString *)collectionId done:(PXJSONBlock)done {
+    JFClient *c = [JFClient shared];
+    NSDictionary *q = @{ @"UserId": c.userId ?: @"", @"ParentId": collectionId ?: @"", @"Recursive": @"true",
+                         @"IncludeItemTypes": @"Movie,Series,Episode", @"SortBy": @"SortName",
+                         @"Fields": JFFields(), @"ImageTypeLimit": @"1", @"EnableImageTypes": @"Primary,Backdrop,Thumb" };
+    [c get:@"/Items" query:q done:^(id json, NSError *err) {
+        if (![json isKindOfClass:[NSDictionary class]] && err) { done(nil, err); return; }
+        done(JFContainer(JFItems(itemsOf(json)), totalOf(json), 0), err);
+    }];
+}
+
+#pragma mark - Playlists
+
+- (void)playlists:(NSDictionary *)q done:(PXJSONBlock)done {
+    JFClient *c = [JFClient shared];
+    NSDictionary *jq = @{ @"UserId": c.userId ?: @"", @"Recursive": @"true", @"IncludeItemTypes": @"Playlist",
+                          @"Fields": JFFields() };
+    [c get:@"/Items" query:jq done:^(id json, NSError *err) {
+        if (![json isKindOfClass:[NSDictionary class]] && err) { done(nil, err); return; }
+        NSArray *type = q[@"playlistType"];
+        NSMutableArray *items = [NSMutableArray array];
+        for (NSDictionary *dto in itemsOf(json)) {
+            // MediaType tells a music playlist from a video one.
+            if ([type isEqual:@"audio"] && ![JFString(dto[@"MediaType"]) isEqual:@"Audio"]) continue;
+            if ([type isEqual:@"video"] && [JFString(dto[@"MediaType"]) isEqual:@"Audio"]) continue;
+            NSDictionary *m = JFItem(dto);
+            if (m) [items addObject:m];
+        }
+        done(JFContainer(items, (NSInteger)items.count, 0), err);
+    }];
+}
+
+- (void)playlistItems:(NSString *)playlistId query:(NSDictionary *)q done:(PXJSONBlock)done {
+    JFClient *c = [JFClient shared];
+    NSMutableDictionary *jq = [NSMutableDictionary dictionary];
+    jq[@"UserId"] = c.userId ?: @"";
+    jq[@"Fields"] = JFFields();
+    if (q[@"X-Plex-Container-Start"]) jq[@"StartIndex"] = q[@"X-Plex-Container-Start"];
+    if (q[@"X-Plex-Container-Size"]) jq[@"Limit"] = q[@"X-Plex-Container-Size"];
+    [c get:[NSString stringWithFormat:@"/Playlists/%@/Items", playlistId] query:jq done:^(id json, NSError *err) {
+        if (![json isKindOfClass:[NSDictionary class]] && err) { done(nil, err); return; }
+        done(JFContainer(JFItems(itemsOf(json)), totalOf(json), 0), err);
+    }];
+}
+
+#pragma mark - Hubs
+
+// One "latest" call per library of the home. itemTypes lets the shelves pick
+// the right card shape.
+- (void)fetchLatestForViews:(NSArray *)views limit:(NSInteger)limit done:(void (^)(NSArray *hubs))done {
+    JFClient *c = [JFClient shared];
+    dispatch_group_t group = dispatch_group_create();
+    NSMutableDictionary *byId = [NSMutableDictionary dictionary];
+    for (NSDictionary *v in views) {
+        if (![v isKindOfClass:[NSDictionary class]]) continue;
+        NSString *vid = [v[@"Id"] description];
+        NSString *ct = v[@"CollectionType"];
+        if (!vid.length || ![ct isKindOfClass:[NSString class]]) continue;
+        dispatch_group_enter(group);
+        NSDictionary *q = @{ @"UserId": c.userId ?: @"", @"ParentId": vid, @"Limit": @(limit), @"Fields": JFFields() };
+        [c get:@"/Items/Latest" query:q done:^(id json, NSError *err) {
+            NSArray *items = JFItems(itemsOf(json));
+            if (items.count) {
+                NSString *ident = nil, *title = nil, *type = nil;
+                if ([ct isEqual:@"movies"]) { ident = @"home.movies.recent"; title = PXL(@"Films ajoutés récemment"); type = @"movie"; }
+                else if ([ct isEqual:@"tvshows"]) { ident = @"home.television.recent"; title = PXL(@"Séries ajoutées récemment"); type = @"mixed"; }
+                else if ([ct isEqual:@"boxsets"]) { ident = @"home.collections.recent"; title = PXL(@"Collections récentes"); type = @"movie"; }
+                else if ([ct isEqual:@"music"]) { ident = @"home.music.recent"; title = PXL(@"Albums ajoutés récemment"); type = @"album"; }
+                if (ident) byId[vid] = hub(ident, title, type, items);
+            }
+            dispatch_group_leave(group);
+        }];
+    }
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSDictionary *v in views) {
+            NSString *vid = [v[@"Id"] description];
+            if (vid && byId[vid]) [out addObject:byId[vid]];
+        }
+        done(out);
+    });
+}
+
+- (void)hubsWithCount:(NSInteger)count done:(PXJSONBlock)done {
+    JFClient *c = [JFClient shared];
+    NSMutableArray *head = [NSMutableArray array];
+    NSDictionary *rq = @{ @"UserId": c.userId ?: @"", @"Limit": @(count), @"MediaTypes": @"Video", @"Fields": JFFields() };
+    [c get:@"/UserItems/Resume" query:rq done:^(id resume, NSError *e1) {
+        NSArray *items = JFItems(itemsOf(resume));
+        if (items.count) [head addObject:hub(@"home.continue", PXL(@"Continuer à regarder"), @"mixed", items)];
+        NSDictionary *nq = @{ @"UserId": c.userId ?: @"", @"Limit": @(count), @"Fields": JFFields() };
+        [c get:@"/Shows/NextUp" query:nq done:^(id next, NSError *e2) {
+            NSArray *eps = JFItems(itemsOf(next));
+            if (eps.count) [head addObject:hub(@"home.ondeck", PXL(@"À l'affiche"), @"episode", eps)];
+            [[JFClient shared] ensureViews:^{
+                [self fetchLatestForViews:[[JFClient shared] cachedViews] limit:count done:^(NSArray *latest) {
+                    done(hubsContainer([head arrayByAddingObjectsFromArray:latest]), nil);
+                }];
+            }];
+        }];
+    }];
+}
+
+- (void)promotedHubs:(NSDictionary *)q count:(NSInteger)count done:(PXJSONBlock)done {
+    NSMutableArray *views = [NSMutableArray array];
+    NSString *ids = [q[@"contentDirectoryID"] isKindOfClass:[NSString class]] ? q[@"contentDirectoryID"] : nil;
+    for (NSString *sid in [ids componentsSeparatedByString:@","]) {
+        if (!sid.length) continue;
+        NSString *ct = [[JFClient shared] sectionTypeForId:sid];
+        if (ct.length) [views addObject:@{ @"Id": sid, @"CollectionType": ct }];
+    }
+    if (!views.count) views = [[[JFClient shared] cachedViews] mutableCopy] ?: [NSMutableArray array];
+    JFClient *c = [JFClient shared];
+    NSMutableArray *head = [NSMutableArray array];
+    NSDictionary *rq = @{ @"UserId": c.userId ?: @"", @"Limit": @(count), @"MediaTypes": @"Video", @"Fields": JFFields() };
+    [c get:@"/UserItems/Resume" query:rq done:^(id resume, NSError *e1) {
+        NSArray *items = JFItems(itemsOf(resume));
+        if (items.count) [head addObject:hub(@"home.continue", PXL(@"Continuer à regarder"), @"mixed", items)];
+        NSDictionary *nq = @{ @"UserId": c.userId ?: @"", @"Limit": @(count), @"Fields": JFFields() };
+        [c get:@"/Shows/NextUp" query:nq done:^(id next, NSError *e2) {
+            NSArray *eps = JFItems(itemsOf(next));
+            if (eps.count) [head addObject:hub(@"home.ondeck", PXL(@"À l'affiche"), @"episode", eps)];
+            [self fetchLatestForViews:views limit:count done:^(NSArray *latest) {
+                done(hubsContainer([head arrayByAddingObjectsFromArray:latest]), nil);
+            }];
+        }];
+    }];
+}
+
+- (void)searchHubs:(NSDictionary *)q done:(PXJSONBlock)done {
+    JFClient *c = [JFClient shared];
+    NSString *term = [q[@"query"] isKindOfClass:[NSString class]] ? q[@"query"] : @"";
+    NSInteger limit = [q[@"limit"] integerValue];
+    if (limit <= 0) limit = 10;
+    if (!term.length) { done(hubsContainer(@[]), nil); return; }
+    NSDictionary *jq = @{ @"UserId": c.userId ?: @"", @"SearchTerm": term, @"Recursive": @"true",
+                          @"IncludeItemTypes": @"Movie,Series,Season,Episode,BoxSet,MusicArtist,MusicAlbum,Audio,Photo",
+                          @"Limit": @(limit * 4), @"Fields": JFFields() };
+    [c get:@"/Items" query:jq done:^(id json, NSError *err) {
+        NSMutableDictionary *groups = [NSMutableDictionary dictionary];
+        for (NSDictionary *dto in itemsOf(json)) {
+            NSDictionary *m = JFItem(dto);
+            if (!m) continue;
+            NSString *type = m[@"type"];
+            // Collections have no search row: they join the movie shelf.
+            if ([type isEqual:@"collection"]) type = @"movie";
+            NSMutableArray *list = groups[type];
+            if (!list) { list = [NSMutableArray array]; groups[type] = list; }
+            if (list.count < (NSUInteger)limit) [list addObject:m];
+        }
+        NSArray *order = @[ @"movie", @"show", @"season", @"episode", @"artist", @"album", @"track", @"photo" ];
+        NSDictionary *titles = @{ @"movie": PXL(@"Films"), @"show": PXL(@"Séries"), @"season": PXL(@"Saisons"),
+                                  @"episode": PXL(@"Épisodes"), @"artist": PXL(@"Artistes"), @"album": PXL(@"Albums"),
+                                  @"track": PXL(@"Morceaux"), @"photo": PXL(@"Photos") };
+        NSMutableArray *hubs = [NSMutableArray array];
+        for (NSString *type in order)
+            if ([groups[type] count]) [hubs addObject:hub([@"search." stringByAppendingString:type], titles[type], type, groups[type])];
+        done(hubsContainer(hubs), err);
+    }];
+}
+
+#pragma mark - Images
 
 - (NSURL *)imageURL:(NSString *)thumb width:(int)w height:(int)h {
-    if (!thumb.length || !_uri) return nil;
-    if (_provider) return [thumb hasPrefix:@"http"] ? publicImageURL(thumb, w, h, 0) : nil;
-    // Let the server resize: decoding full-size posters would exhaust 512 MB.
-    NSString *u = [NSString stringWithFormat:@"%@/photo/:/transcode?width=%d&height=%d&minSize=1&upscale=1&url=%@&X-Plex-Token=%@",
-                   _uri, w, h, PXEncode(thumb), PXEncode(self.token)];
-    return [NSURL URLWithString:u];
+    if (!thumb.length) return nil;
+    return [[JFClient shared] imageURLForPath:thumb width:w height:h blur:0];
 }
 
 - (NSURL *)artURL:(NSString *)art width:(int)w height:(int)h blur:(int)blur {
-    if (!art.length || !_uri) return nil;
-    if (_provider) return [art hasPrefix:@"http"] ? publicImageURL(art, w, h, blur) : nil;
-    NSString *u = [NSString stringWithFormat:@"%@/photo/:/transcode?width=%d&height=%d&minSize=1&upscale=1%@&url=%@&X-Plex-Token=%@",
-                   _uri, w, h, blur ? [NSString stringWithFormat:@"&blur=%d", blur] : @"", PXEncode(art), PXEncode(self.token)];
-    return [NSURL URLWithString:u];
-}
-
-- (void)metadata:(NSString *)ratingKey done:(PXJSONBlock)done {
-    NSString *path = [NSString stringWithFormat:@"/library/metadata/%@?includeChapters=1&includeExtras=1", ratingKey];
-    [self get:path done:^(NSDictionary *mc, NSError *err) {
-        id m = [mc[@"Metadata"] isKindOfClass:[NSArray class]] ? [mc[@"Metadata"] firstObject] : nil;
-        done(m, err ?: (m ? nil : [NSError errorWithDomain:@"PXPlex" code:4 userInfo:@{ NSLocalizedDescriptionKey: PXL(@"Élément introuvable") }]));
-    }];
+    if (!art.length) return nil;
+    return [[JFClient shared] imageURLForPath:art width:w height:h blur:blur];
 }
 
 #pragma mark - Playback
 
 // What the A5 decodes in hardware with AVPlayer (Apple TV 3 specs):
-// H.264 High <= 4.1 up to 1080p30 in MP4/MOV, AAC / MP3 audio.
-// AC-3 is listed by Apple but measured on this device: AVPlayer recognises the
-// track and stalls at 0 s. Anything not AAC/MP3 goes through the server.
+// H.264 up to 1080p30 in MP4/MOV, AAC / MP3 audio.
 static BOOL canDirectPlay(NSDictionary *media) {
     NSString *v = [media[@"videoCodec"] lowercaseString];
     NSString *a = [media[@"audioCodec"] lowercaseString];
@@ -211,159 +738,201 @@ static BOOL canDirectPlay(NSDictionary *media) {
     return okV && okA && okC && okF;
 }
 
+- (NSString *)plexQuery {
+    NSString *token = self.token ?: @"";
+    return [NSString stringWithFormat:@"api_key=%@", PXEncode(token)];
+}
+
 - (void)preparePlayback:(NSDictionary *)metadata offset:(double)seconds done:(PXJSONBlock)done {
-    if (!_uri) {
-        __weak PXServer *weak = self;
-        [self connect:^(id json, NSError *err) {
-            if (err) { done(nil, err); return; }
-            [weak preparePlayback:metadata offset:seconds done:done];
-        }];
-        return;
-    }
-    // Chosen version (Media entry), see -[PXItem mediaIndex].
+    JFClient *c = [JFClient shared];
+    if (!c.configured) { done(nil, jfError(2, PXL(@"Serveur non configuré"))); return; }
     PXItem *it = [PXItem itemWithJSON:metadata];
     NSDictionary *media = it.media;
     NSDictionary *part = it.part;
-    NSInteger mediaIndex = it.mediaIndex;
-    NSString *token = self.token;
-    // Direct play only plays the default audio track and no subtitles:
-    // any other choice goes through the server (remux or transcode).
-    BOOL defaultTracks = !it.selectedSubtitle && (!it.selectedAudio || it.selectedAudio.streamID == [it.audioStreams.firstObject streamID]);
-    // Extras (trailers…) are hosted online: the iOS 8 TLS stack fails on their
-    // CDN, the server fetches them instead.
-    BOOL online = it.type == PXItemClip;
-    if (media && part[@"key"] && canDirectPlay(media) && defaultTracks && !online) {
-        NSString *u = [NSString stringWithFormat:@"%@%@?%@", _uri, part[@"key"], [self plexQuery]];
-        done(@{ @"url": [NSURL URLWithString:u], @"directPlay": @YES, @"mode": PXL(@"Lecture directe") }, nil);
+    NSString *itemId = it.ratingKey;
+    if (!itemId.length || !media || !part) { done(nil, jfError(3, PXL(@"Média indisponible"))); return; }
+
+    NSString *mediaId = [media[@"id"] description] ?: itemId;
+    NSInteger defaultAudio = [media[@"defaultAudioIndex"] integerValue];
+    BOOL defaultTracks = !it.selectedSubtitle &&
+        (!it.selectedAudio || it.selectedAudio.streamID == defaultAudio);
+    BOOL direct = canDirectPlay(media) && defaultTracks && it.type != PXItemClip;
+
+    _sessions[itemId] = NSUUID.UUID.UUIDString.lowercaseString;
+    _mediaSources[itemId] = mediaId;
+    _methods[itemId] = direct ? @"DirectPlay" : @"Transcode";
+    [_started removeObject:itemId];
+
+    if (direct) {
+        NSDictionary *q = @{ @"Static": @"true", @"MediaSourceId": mediaId, @"api_key": c.token ?: @"" };
+        NSString *url = [c absoluteURL:[NSString stringWithFormat:@"/Videos/%@/stream", itemId] query:q];
+        done(@{ @"url": [NSURL URLWithString:url], @"directPlay": @YES, @"mode": PXL(@"Lecture directe") }, nil);
         return;
     }
-    NSString *session = [[NSUUID UUID] UUIDString].lowercaseString;
-    NSString *profile =
-        @"add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=h264&audioCodec=aac&replace=true)"
-        @"+add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.level&value=40)"
-        @"+add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.width&value=1920)"
-        @"+add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.height&value=1080)";
-    NSString *query = [NSString stringWithFormat:
-        @"path=%@&mediaIndex=%ld&partIndex=0&protocol=hls&fastSeek=1"
-        @"&directPlay=0&directStream=1&directStreamAudio=1&videoQuality=100&maxVideoBitrate=%d&videoResolution=1920x1080"
-        @"&subtitles=burn&subtitleSize=%d&audioBoost=100&location=wan&offset=%.0f&session=%@&X-Plex-Session-Identifier=%@"
-        @"&X-Plex-Client-Profile-Extra=%@",
-        PXEncode([@"/library/metadata/" stringByAppendingString:metadata[@"ratingKey"] ?: @""]), (long)mediaIndex,
-        [PXSettingGet(@"maxBitrate") intValue] ?: 8000, [PXSettingGet(@"subtitleSize") intValue] ?: 100, seconds, session, session, PXEncode(profile)];
-    // Current PMS refuses start.m3u8 for a session that has not asked for a
-    // decision first ("session lacking decision"): ask, then start.
-    NSString *base = _uri;
-    [self request:@"GET" path:[@"/video/:/transcode/universal/decision?" stringByAppendingString:query] timeout:30
-          headers:@{ @"X-Plex-Session-Identifier": session } done:^(NSDictionary *json, NSError *err) {
-        NSDictionary *mc = json[@"MediaContainer"];
-        NSInteger code = [mc[@"generalDecisionCode"] integerValue];
-        if (err || (code >= 2000)) {
-            NSString *why = mc[@"generalDecisionText"] ?: mc[@"transcodeDecisionText"] ?: err.localizedDescription ?: PXL(@"refus du serveur");
-            PXLog(@"playback: decision failed %ld %@", (long)code, why);
-            done(nil, [NSError errorWithDomain:@"PXPlex" code:code userInfo:@{ NSLocalizedDescriptionKey: why }]);
-            return;
-        }
-        // Per-stream decisions: copy (remux) or transcode.
-        NSString *video = @"?", *audio = @"?";
-        NSDictionary *dm = [[mc[@"Metadata"] firstObject][@"Media"] firstObject];
-        id streams = [[dm[@"Part"] firstObject] objectForKey:@"Stream"];
-        for (NSDictionary *st in [streams isKindOfClass:[NSArray class]] ? streams : @[]) {
-            NSString *d = [st[@"decision"] isEqual:@"copy"] ? PXL(@"copie") : ([st[@"decision"] isEqual:@"transcode"] ? PXL(@"transcodage") : st[@"decision"]);
-            if ([st[@"streamType"] intValue] == 1 && d) video = d;
-            if ([st[@"streamType"] intValue] == 2 && d) audio = d;
-        }
-        NSString *mode = PXLF(@"Vidéo : %@ · Audio : %@", video, audio);
-        PXLog(@"playback: decision %ld (%@) %@", (long)code, mc[@"generalDecisionText"], mode);
-        NSString *u = [NSString stringWithFormat:@"%@/video/:/transcode/universal/start.m3u8?%@&%@", base, query, [[PXPlex shared] plexQuery:token]];
-        done(@{ @"url": [NSURL URLWithString:u], @"directPlay": @NO, @"session": session, @"mode": mode }, nil);
-    }];
+
+    NSString *session = _sessions[itemId];
+    NSInteger bitrate = [PXSettingGet(@"maxBitrate") integerValue] ?: 8000;
+    NSMutableDictionary *q = [NSMutableDictionary dictionary];
+    q[@"MediaSourceId"] = mediaId;
+    q[@"VideoCodec"] = @"h264";
+    q[@"AudioCodec"] = @"aac";
+    q[@"AudioBitrate"] = @"192000";
+    q[@"AudioChannels"] = @"2";
+    q[@"VideoBitrate"] = @(MAX(1, bitrate) * 1000);
+    q[@"MaxWidth"] = @"1920";
+    q[@"MaxHeight"] = @"1080";
+    q[@"StartTimeTicks"] = @"0";
+    q[@"PlaySessionId"] = session;
+    // Force a real H.264/AAC transcode: iOS 8 AVPlayer stalls on some copied
+    // streams (AC-3 in particular) even when the source looks compatible.
+    q[@"AllowVideoStreamCopy"] = @"false";
+    q[@"AllowAudioStreamCopy"] = @"false";
+    q[@"EnableAutoStreamCopy"] = @"false";
+    if (it.selectedAudio) q[@"AudioStreamIndex"] = @(it.selectedAudio.streamID);
+    if (it.selectedSubtitle) {
+        q[@"SubtitleStreamIndex"] = @(it.selectedSubtitle.streamID);
+        q[@"SubtitleMethod"] = @"Encode";
+    }
+    q[@"api_key"] = c.token ?: @"";
+    NSString *url = [c absoluteURL:[NSString stringWithFormat:@"/Videos/%@/master.m3u8", itemId] query:q];
+    PXLog(@"playback: transcode %@ (%@) session %@", itemId, media[@"container"], session);
+    done(@{ @"url": [NSURL URLWithString:url], @"directPlay": @NO, @"session": session,
+            @"mode": PXL(@"Transcodage H.264 · AAC") }, nil);
+}
+
+- (void)reportTimeline:(NSDictionary *)metadata state:(NSString *)state timeMs:(long long)t {
+    NSString *itemId = metadata[@"ratingKey"];
+    if (!itemId.length) return;
+    JFClient *c = [JFClient shared];
+    NSMutableDictionary *body = [NSMutableDictionary dictionary];
+    body[@"ItemId"] = itemId;
+    if (_sessions[itemId]) body[@"PlaySessionId"] = _sessions[itemId];
+    if (_mediaSources[itemId]) body[@"MediaSourceId"] = _mediaSources[itemId];
+    body[@"PositionTicks"] = @(MAX(0, t) * 10000);
+    body[@"IsPaused"] = @([state isEqual:@"paused"]);
+    body[@"IsMuted"] = @NO;
+    body[@"CanSeek"] = @YES;
+    body[@"PlayMethod"] = _methods[itemId] ?: @"Transcode";
+    body[@"RepeatMode"] = @"RepeatNone";
+    if ([state isEqual:@"stopped"]) {
+        [c post:@"/Sessions/Playing/Stopped" query:nil body:body done:nil];
+        [_sessions removeObjectForKey:itemId];
+        [_methods removeObjectForKey:itemId];
+        [_mediaSources removeObjectForKey:itemId];
+        [_started removeObject:itemId];
+        return;
+    }
+    if ([state isEqual:@"playing"] && ![_started containsObject:itemId]) {
+        [_started addObject:itemId];
+        [c post:@"/Sessions/Playing" query:nil body:body done:nil];
+    } else {
+        [c post:@"/Sessions/Playing/Progress" query:nil body:body done:nil];
+    }
+}
+
+- (void)stopTranscode:(NSString *)session {
+    if (!session.length) return;
+    NSMutableDictionary *q = [NSMutableDictionary dictionary];
+    q[@"deviceId"] = [JFClient shared].deviceId ?: @"";
+    q[@"playSessionId"] = session;
+    [[JFClient shared] delete:@"/Videos/ActiveEncodings" query:q done:nil];
+}
+
+- (void)setWatched:(BOOL)watched item:(NSDictionary *)metadata {
+    NSString *itemId = metadata[@"ratingKey"];
+    if (!itemId.length) return;
+    NSDictionary *q = @{ @"UserId": [JFClient shared].userId ?: @"" };
+    NSString *path = [NSString stringWithFormat:@"/UserPlayedItems/%@", itemId];
+    if (watched) [[JFClient shared] post:path query:q body:nil done:nil];
+    else [[JFClient shared] delete:path query:q done:nil];
+}
+
+- (void)selectStreamsForPart:(NSDictionary *)part audio:(NSInteger)audioID subtitle:(NSInteger)subtitleID done:(PXJSONBlock)done {
+    NSString *itemId = [part[@"itemId"] description] ?: [part[@"id"] description];
+    // audio: -1 unchanged, >= 0 stream index.
+    // subtitles: -2 unchanged, -1 none, >= 0 stream index.
+    NSInteger sub = -2;
+    if (subtitleID == -1) sub = -1;
+    else if (subtitleID >= 0) sub = subtitleID;
+    JFSetTrackChoice(itemId, audioID >= 0 ? audioID : -1, sub);
+    if (done) done(@{}, nil);
+}
+
+#pragma mark - Rating / tracks (PUT)
+
+- (void)put:(NSString *)path done:(PXJSONBlock)done {
+    NSString *p = path;
+    NSDictionary *q = @{};
+    NSRange r = [path rangeOfString:@"?"];
+    if (r.location != NSNotFound) {
+        p = [path substringToIndex:r.location];
+        q = parseQuery([path substringFromIndex:NSMaxRange(r)]);
+    }
+    if ([p isEqual:@"/:/rate"]) {
+        NSString *itemId = [q[@"key"] description];
+        NSInteger rating = [q[@"rating"] integerValue];
+        if (!itemId.length) { if (done) done(@{}, nil); return; }
+        JFSetUserRating(itemId, rating > 0 ? rating : 0);
+        NSDictionary *jq = @{ @"likes": rating > 0 ? @"true" : @"false" };
+        NSString *api = [NSString stringWithFormat:@"/UserItems/%@/Rating", itemId];
+        if (rating > 0) [[JFClient shared] post:api query:jq body:nil done:^(id j, NSError *e) { if (done) done(@{}, e); }];
+        else [[JFClient shared] delete:api query:nil done:^(id j, NSError *e) { if (done) done(@{}, e); }];
+        return;
+    }
+    if ([p hasPrefix:@"/library/parts/"]) {
+        // Selections are already stored by -selectStreamsForPart:.
+        if (done) done(@{}, nil);
+        return;
+    }
+    PXLog(@"jellyfin: unsupported PUT %@", p);
+    if (done) done(@{}, nil);
 }
 
 #pragma mark - Music
 
-// Direct play for what AVPlayer decodes (MP3, AAC, ALAC); anything else
-// (FLAC, Opus, Vorbis, WMA…) is converted by the server to AAC over HLS.
 - (void)prepareAudio:(NSDictionary *)track done:(PXJSONBlock)done { [self prepareAudio:track convert:NO done:done]; }
 
 - (void)prepareAudio:(NSDictionary *)track convert:(BOOL)convert done:(PXJSONBlock)done {
-    if (!_uri) {
-        __weak PXServer *weak = self;
-        [self connect:^(id json, NSError *err) {
-            if (err) { done(nil, err); return; }
-            [weak prepareAudio:track convert:convert done:done];
-        }];
-        return;
-    }
+    JFClient *c = [JFClient shared];
+    if (!c.configured) { done(nil, jfError(2, PXL(@"Serveur non configuré"))); return; }
     PXItem *it = [PXItem itemWithJSON:track];
+    NSString *itemId = it.ratingKey;
+    if (!itemId.length) { done(nil, jfError(3, PXL(@"Média indisponible"))); return; }
     NSString *codec = [it.media[@"audioCodec"] lowercaseString] ?: @"";
-    NSString *key = it.part[@"key"];
-    if (!convert && key && [@[ @"mp3", @"aac", @"alac" ] containsObject:codec]) {
-        NSString *u = [NSString stringWithFormat:@"%@%@?%@", _uri, key, [self plexQuery]];
-        done(@{ @"url": [NSURL URLWithString:u], @"directPlay": @YES }, nil);
+    NSString *mediaId = [it.media[@"id"] description] ?: itemId;
+    _sessions[itemId] = NSUUID.UUID.UUIDString.lowercaseString;
+    _mediaSources[itemId] = mediaId;
+    _methods[itemId] = @"Transcode";
+    if (!convert && [@[ @"mp3", @"aac", @"alac" ] containsObject:codec]) {
+        NSDictionary *q = @{ @"Static": @"true", @"MediaSourceId": mediaId, @"api_key": c.token ?: @"" };
+        NSString *url = [c absoluteURL:[NSString stringWithFormat:@"/Audio/%@/stream", itemId] query:q];
+        _methods[itemId] = @"DirectPlay";
+        done(@{ @"url": [NSURL URLWithString:url], @"directPlay": @YES }, nil);
         return;
     }
-    NSString *session = [[NSUUID UUID] UUIDString].lowercaseString;
-    NSString *profile = @"add-transcode-target(type=musicProfile&context=streaming&protocol=hls&container=mpegts&audioCodec=aac&replace=true)";
-    NSString *query = [NSString stringWithFormat:
-        @"path=%@&mediaIndex=0&partIndex=0&protocol=hls&directPlay=0&directStream=1&musicBitrate=320"
-        @"&session=%@&X-Plex-Session-Identifier=%@&X-Plex-Client-Profile-Extra=%@",
-        PXEncode([@"/library/metadata/" stringByAppendingString:track[@"ratingKey"] ?: @""]), session, session, PXEncode(profile)];
-    NSString *base = _uri, *token = self.token;
-    [self request:@"GET" path:[@"/music/:/transcode/universal/decision?" stringByAppendingString:query] timeout:30
-          headers:@{ @"X-Plex-Session-Identifier": session } done:^(NSDictionary *json, NSError *err) {
-        NSDictionary *mc = json[@"MediaContainer"];
-        NSInteger code = [mc[@"generalDecisionCode"] integerValue];
-        if (err || code >= 2000) {
-            NSString *why = mc[@"generalDecisionText"] ?: err.localizedDescription ?: PXL(@"refus du serveur");
-            PXLog(@"music: decision failed %ld %@", (long)code, why);
-            done(nil, [NSError errorWithDomain:@"PXPlex" code:code userInfo:@{ NSLocalizedDescriptionKey: why }]);
-            return;
-        }
-        NSString *u = [NSString stringWithFormat:@"%@/music/:/transcode/universal/start.m3u8?%@&%@", base, query, [[PXPlex shared] plexQuery:token]];
-        done(@{ @"url": [NSURL URLWithString:u], @"directPlay": @NO, @"session": session }, nil);
-    }];
+    NSMutableDictionary *q = [NSMutableDictionary dictionary];
+    q[@"MediaSourceId"] = mediaId;
+    q[@"AudioCodec"] = @"aac";
+    q[@"AudioBitrate"] = @"320000";
+    q[@"MaxAudioChannels"] = @"2";
+    q[@"PlaySessionId"] = _sessions[itemId];
+    q[@"EnableAutoStreamCopy"] = @"false";
+    q[@"api_key"] = c.token ?: @"";
+    NSString *url = [c absoluteURL:[NSString stringWithFormat:@"/Audio/%@/master.m3u8", itemId] query:q];
+    done(@{ @"url": [NSURL URLWithString:url], @"directPlay": @NO, @"session": _sessions[itemId] }, nil);
 }
+
+- (void)stopAudioTranscode:(NSString *)session { [self stopTranscode:session]; }
+
+#pragma mark - Text
 
 - (void)getText:(NSString *)path done:(void (^)(NSString *))done {
-    if (!_uri) { done(nil); return; }
-    NSString *u = [NSString stringWithFormat:@"%@%@%@%@", _uri, path, [path containsString:@"?"] ? @"&" : @"?", [self plexQuery]];
-    [[[NSURLSession sharedSession] dataTaskWithURL:[NSURL URLWithString:u] completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+    NSString *url = [[JFClient shared] absoluteURL:path query:@{ @"api_key": [JFClient shared].token ?: @"" }];
+    [[[NSURLSession sharedSession] dataTaskWithURL:[NSURL URLWithString:url] completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
         NSInteger code = [(NSHTTPURLResponse *)r statusCode];
         NSString *t = (!e && code == 200 && d.length) ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
-        dispatch_async(dispatch_get_main_queue(), ^{ done(t); });
+        dispatch_async(dispatch_get_main_queue(), ^{ if (done) done(t); });
     }] resume];
-}
-
-- (void)stopAudioTranscode:(NSString *)session {
-    if (!session) return;
-    NSString *path = [NSString stringWithFormat:@"/music/:/transcode/universal/stop?session=%@&X-Plex-Session-Identifier=%@", session, session];
-    [self request:@"GET" path:path timeout:10 headers:@{ @"X-Plex-Session-Identifier": session } done:nil];
-}
-
-- (void)reportTimeline:(NSDictionary *)metadata state:(NSString *)state timeMs:(long long)t {
-    NSString *rk = metadata[@"ratingKey"];
-    NSString *path = [NSString stringWithFormat:@"/:/timeline?ratingKey=%@&key=%@&state=%@&time=%lld&duration=%@&identifier=com.plexapp.plugins.library",
-                      rk, PXEncode([@"/library/metadata/" stringByAppendingString:rk]), state, t, metadata[@"duration"] ?: @0];
-    [self request:@"GET" path:path timeout:10 headers:nil done:nil];
-}
-
-- (void)stopTranscode:(NSString *)session {
-    if (!session) return;
-    NSString *path = [NSString stringWithFormat:@"/video/:/transcode/universal/stop?session=%@&X-Plex-Session-Identifier=%@", session, session];
-    [self request:@"GET" path:path timeout:10 headers:@{ @"X-Plex-Session-Identifier": session } done:nil];
-}
-
-- (void)setWatched:(BOOL)watched item:(NSDictionary *)metadata {
-    NSString *path = [NSString stringWithFormat:@"/:/%@?key=%@&identifier=com.plexapp.plugins.library",
-                      watched ? @"scrobble" : @"unscrobble", metadata[@"ratingKey"]];
-    [self request:@"GET" path:path timeout:10 headers:nil done:nil];
-}
-
-- (void)selectStreamsForPart:(NSDictionary *)part audio:(NSInteger)audioID subtitle:(NSInteger)subtitleID done:(PXJSONBlock)done {
-    NSMutableString *path = [NSMutableString stringWithFormat:@"/library/parts/%@?allParts=1", part[@"id"]];
-    if (audioID >= 0) [path appendFormat:@"&audioStreamID=%ld", (long)audioID];
-    if (subtitleID >= 0) [path appendFormat:@"&subtitleStreamID=%ld", (long)subtitleID];
-    [self put:path done:done];
 }
 
 @end
