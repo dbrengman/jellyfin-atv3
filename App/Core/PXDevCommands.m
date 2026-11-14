@@ -158,6 +158,25 @@ void PXRegisterDevCommands(void) {
             PXLog(@"hide: sent for %@", ident);
         }
     });
+    // unhide <merchant-id>: remove the "hidden" parental-control entry that
+    // _hideInternetApplianceWithMerchantIdentifier: wrote, then restart the UI.
+    PXDebugRegister(@"unhide", ^(NSArray *a) {
+        if (!a.count) return;
+        NSString *ident = a[0];
+        if ([ident hasPrefix:@"merchant."]) ident = [ident substringFromIndex:9];
+        NSString *suffix = [@"internet." stringByAppendingString:ident];
+        NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:@"com.apple.frontrow"];
+        NSArray *arr = [d arrayForKey:@"ParentalControlCategoryAccessModes"];
+        NSMutableArray *out = [NSMutableArray array];
+        BOOL changed = NO;
+        for (NSDictionary *e in arr) {
+            NSString *cat = [e isKindOfClass:[NSDictionary class]] ? e[@"BRParentalControlCategory"] : nil;
+            if ([cat isKindOfClass:[NSString class]] && [cat hasSuffix:suffix]) { changed = YES; continue; }
+            [out addObject:e];
+        }
+        if (changed) { [d setObject:out forKey:@"ParentalControlCategoryAccessModes"]; [d synchronize]; }
+        PXLog(@"unhide: %@ changed=%d remaining=%lu", ident, changed, (unsigned long)out.count);
+    });
     // meta <ratingKey>: streams and selected tracks of one item.
     PXDebugRegister(@"meta", ^(NSArray *a) {
         if (!a.count) return;
