@@ -94,6 +94,14 @@ void PXRegisterDevCommands(void) {
             PXLog(@"menu: key=%@ name=%@ principal=%@", [info valueForKey:@"key"], [info valueForKey:@"name"], [info valueForKey:@"principalClassName"]);
         id menu = [(id)PXCls("ATVMainMenuController") performSelector:@selector(mainMenu)];
         PXLog(@"menu: focus=%@ top=%@", [menu performSelector:@selector(focusedGridAppliance)], [menu performSelector:@selector(focusedTopShelfAppliance)]);
+        for (id app in [menu performSelector:@selector(otherAppliances)]) {
+            id info = [app respondsToSelector:@selector(applianceInfo)] ? [app performSelector:@selector(applianceInfo)] : nil;
+            PXLog(@"menu grid: %@ %@", [info performSelector:@selector(key)], [info performSelector:@selector(merchantIdentifier)]);
+        }
+        for (id app in [menu performSelector:@selector(topShelfAppliances)]) {
+            id info = [app respondsToSelector:@selector(applianceInfo)] ? [app performSelector:@selector(applianceInfo)] : nil;
+            PXLog(@"menu top: %@ %@", [info performSelector:@selector(key)], [info performSelector:@selector(merchantIdentifier)]);
+        }
     });
     // where: the controller stack and the main menu's focused appliance.
     PXDebugRegister(@"where", ^(NSArray *a) {
@@ -129,6 +137,26 @@ void PXRegisterDevCommands(void) {
         [s performSelector:@selector(updateQuery)];
         [s performSelector:@selector(scheduleSearch)];
         [[[PXCls("BRApplicationStackManager") singleton] stack] pushController:PXHostControllerForScreen(s)];
+    });
+    // hide <merchant-id>: hide an internet/app-store appliance from the main
+    // menu (the same action as the Home Screen "Hide This Item" dialog).
+    PXDebugRegister(@"hide", ^(NSArray *a) {
+        if (!a.count) return;
+        NSString *ident = a[0];
+        if ([ident hasPrefix:@"merchant."]) ident = [ident substringFromIndex:9];
+        id menu = [(id)PXCls("ATVMainMenuController") performSelector:@selector(mainMenu)];
+        id mgr = [PXCls("BRApplianceManager") singleton];
+        id info = [mgr performSelector:@selector(applianceInfoForApplianceIdentifier:)
+                           withObject:[@"merchant." stringByAppendingString:ident]];
+        id app = info ? [mgr performSelector:@selector(applianceForInfo:) withObject:info] : nil;
+        BOOL can = NO;
+        if (menu && app && [menu respondsToSelector:@selector(_applianceCanBeHidden:)])
+            can = ((BOOL (*)(id, SEL, id))objc_msgSend)(menu, @selector(_applianceCanBeHidden:), app);
+        PXLog(@"hide: %@ info=%@ app=%@ can=%d", ident, info, app, can);
+        if (menu && [menu respondsToSelector:@selector(_hideInternetApplianceWithMerchantIdentifier:)]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(menu, @selector(_hideInternetApplianceWithMerchantIdentifier:), ident);
+            PXLog(@"hide: sent for %@", ident);
+        }
     });
     // meta <ratingKey>: streams and selected tracks of one item.
     PXDebugRegister(@"meta", ^(NSArray *a) {
